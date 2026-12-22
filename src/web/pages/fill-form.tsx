@@ -19,8 +19,8 @@ import { Button, cx, Dialog, Field, Input, Panel, Pill, Select, Textarea } from 
 import { WorkProgress } from "../ui/progress.tsx";
 
 /** Opens a form and shows it. The same for an address you paste and for a job's own button. */
-export async function openForm(address: string, jobId: string | null) {
-  if (await act("fill/start", { address, jobId })) navigate(href("/jobs", { tab: "fill" }));
+export async function openForm(from: { address: string } | { jobId: string }) {
+  if (await act("fill/start", from)) navigate(href("/jobs", { tab: "fill" }));
 }
 
 /** An application form on any website, filled in with you: every step waits for your approval. */
@@ -42,13 +42,13 @@ function Start() {
           event.preventDefault();
           if (!checked || problem) return;
           setBusy(true);
-          await openForm(address, null);
+          await openForm({ address });
           setBusy(false);
         }}
       >
         <Field
           label="Address of the job or its form"
-          hint={problem ?? "Any website. For a job in Herald, press “Fill in the form” on it."}
+          hint={problem ?? "Any website, or a job on LinkedIn that applies on the company's site."}
         >
           {(id) => (
             <div className="flex gap-2">
@@ -67,7 +67,7 @@ function Start() {
                 className="h-10 max-md:h-11"
                 disabled={busy || !checked || Boolean(problem)}
               >
-                Open
+                {busy ? "Opening…" : "Open"}
               </Button>
             </div>
           )}

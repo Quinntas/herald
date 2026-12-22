@@ -3,8 +3,10 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import type { SsiHabits, SsiScore } from "../core/ssi.ts";
-import { formAddress } from "../core/fill.ts";
-import { REPLY_KINDS, STYLE_NAMES, type Card, type Settings } from "../core/types.ts";
+import { applyAddress } from "../core/apply.ts";
+import { formIn } from "../core/tags.ts";
+import { REPLY_KINDS, STYLE_NAMES, type Card, type Job, type Settings } from "../core/types.ts";
+import { companyPage, EasyApplyOnly } from "./apply-link.ts";
 import { Auth, AuthError, type AuthState } from "./auth.ts";
 import { BrowserError, type Browsers } from "./browser.ts";
 import { sessionFromLiAt, type SessionCookie } from "./firefox.ts";
@@ -249,6 +251,31 @@ class HttpError extends Error {
 export function createApp(options: AppOptions) {
   const { store, auth, tasks, filler, linkedin, google, browsers, vault, publicHost, setupCode } =
     options;
+
+  const readLinkedIn: Browsers["read"] = (work) => browsers.read(work);
+
+  /** The page a job is applied to on. Once found it is kept, so LinkedIn is asked only once. */
+  async function formOf(jobId: string): Promise<string> {
+    const found = await store.job(jobId);
+    if (!found) throw new HttpError("That job no longer exists", 404);
+    const from = applyAddress(found.job, found.description);
+    if (!from) throw new HttpError("This posting gives no address to apply at", 400);
+    const keep = async (patch: Partial<Job>) => {
+      const fresh = (await store.job(jobId))?.job;
+      if (fresh) await store.saveJob({ ...fresh, ...patch });
+    };
+    try {
+      const url = await companyPage(from, readLinkedIn);
+      if (url !== from && url !== found.job.url) {
+        const name = formIn(url)?.name ?? new URL(url).hostname.replace(/^www\./, "");
+        await keep({ form: { name, url } });
+      }
+      return url;
+    } catch (error) {
+      if (error instanceof EasyApplyOnly) await keep({ easyApply: true });
+      throw error;
+    }
+  }
 
   /** The token `bun run sync` sends. Made on first use; shown in Settings. */
   async function syncToken(rotate = false): Promise<string> {
@@ -715,11 +742,14 @@ export function createApp(options: AppOptions) {
       case "POST /api/fill/start": {
         const input = await body(
           request,
-          z.object({ address: text(2000), jobId: id.nullable().default(null) }),
+          z.union([z.object({ jobId: id }), z.object({ address: text(2000) })]),
         );
-        const address = formAddress(input.address);
-        if ("problem" in address) throw new HttpError(address.problem, 400);
-        await filler.start({ url: address.url, jobId: input.jobId });
+        filler.mustBeFree();
+        await filler.start(
+          "jobId" in input
+            ? { url: await formOf(input.jobId), jobId: input.jobId }
+            : { url: await companyPage(input.address, readLinkedIn), jobId: null },
+        );
         return ok();
       }
       case "POST /api/fill/answers": {

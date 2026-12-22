@@ -20,7 +20,7 @@ const ABOUT_YOU =
   /\b(race(?! condition)|racial|hispanic|latin[oax]|citizen(ship)?|ethnic\w*|gender|sex|sexual|pronouns?|transgender|lgbt\w*|disabilit(y|ies)|disabled|veteran|religio\w*|marital|date of birth|birth ?date|birthday|age|nationality|ra[cç]a|etnia|g[eê]nero|defici[eê]ncia|data de nascimento|estado civil|orienta[cç][aã]o)\b/i;
 /** A promise made in your name. */
 const PROMISE =
-  /\b(i (hereby |have read |understand|agree|consent|certify|confirm|acknowledge|accept|authori[sz]e|declare|attest)|agree to|consent|privacy (policy|notice)|terms (of|and)|gdpr|lgpd|signature|concordo|aceito|autorizo|declaro|li e|pol[ií]tica de privacidade|assinatura)/i;
+  /\b(i (hereby |have read |understand|agree|consent|certify|confirm|acknowledge|accept|authori[sz]e|declare|attest)|agree to|consent|privacy (policy|notice)|terms (of|and)|gdpr|lgpd|signature|attestation|acknowledge?ment|concordo|aceito|autorizo|declaro|li e|pol[ií]tica de privacidade|assinatura)/i;
 
 type Asked = Pick<FillField, "label" | "type" | "hint">;
 export const isSecret = ({ label, type }: Asked) => type === "password" || SECRET.test(label);
@@ -150,9 +150,9 @@ export function fillProblem(field: FillField, value: FillValue): string | null {
 
 const SUBMIT =
   /\bsubmit\b|\bsend\b(?!.*\b(link|code|again)\b)|\bfinish\b|\benviar\b|\bfinalizar\b|\bcomplete application\b/i;
-const NEXT = /^(next|continue|proceed|save (and|&) (continue|next)|review|pr[oó]xim\w+|continuar|avan[cç]ar|siguiente)\b/i; // prettier-ignore
+const NEXT = /^(next(?!\.)|continue|proceed|save (and|&) (continue|next)|review|pr[oó]xim\w+|continuar|avan[cç]ar|siguiente)\b/i; // prettier-ignore
 const OPEN =
-  /\bapply\b|\bcandidat\w+|\binscrev\w+|\bpostular\w*|\bi.?m interested\b|\bstart application\b/i;
+  /\bapply\b|\bcandidat(ar|ura|e-se|ar-se)\b|\binscrev\w+|\bpostular\w*|\bi.?m interested\b|\bstart application\b/i;
 
 /** What a button does, from its words. Whatever may send the form counts as sending it. */
 export function buttonKind(label: string, sends: boolean, hasFields: boolean): FillButton["kind"] {
@@ -162,10 +162,24 @@ export function buttonKind(label: string, sends: boolean, hasFields: boolean): F
   return OPEN.test(label) ? "open" : "other";
 }
 
+/** The opening is gone, in the words of its own page. */
+export const SAYS_CLOSED =
+  /\b((job|posting|position|role|opening|vacancy|vaga)( posting)? (is|has been|was|foi|est[aá]) (now )?(closed|filled|expired|encerrada|fechada|preenchida)|no longer (accepting applications|available|open|active|exists?)|(job|page) (was )?not found|vaga encerrada)\b/i;
+
 export const SAYS_SENT =
   /\b(thank(s| you) for (applying|your (application|interest|submission))|application (has been |was |is )?(successfully )?(received|submitted|sent|complete)|we.?ve (received|got) your application|successfully (applied|submitted)|(candidatura|inscri[cç][aã]o) (foi )?(enviada|recebida|realizada)|obrigad[oa] por se candidatar)\b/i;
 
-/** The address to open, or why it cannot be. */
+/** The number of a posting on LinkedIn, from any address that shows it. */
+export function linkedinJobId(url: string): string | null {
+  if (!/^https?:\/\/([a-z]+\.)?linkedin\.com\/jobs\b/i.test(url)) return null;
+  return (
+    url.match(/\/jobs\/view\/(?:[^/?#]*-)?(\d{6,})/)?.[1] ??
+    url.match(/[?&]currentJobId=(\d{6,})/)?.[1] ??
+    null
+  );
+}
+
+/** The address to open, or why it cannot be. A posting on LinkedIn leads on to the company's. */
 export function formAddress(text: string): { url: string } | { problem: string } {
   let url: URL;
   try {
@@ -178,10 +192,12 @@ export function formAddress(text: string): { url: string } | { problem: string }
     return { problem: "That is not a web address" };
   if (/^[\d.]+$/.test(host) || host.includes(":") || /\.(local|internal|localhost)$/i.test(host))
     return { problem: "Herald only opens forms on public websites" };
+  const posting = linkedinJobId(url.href);
+  if (posting) return { url: `https://www.linkedin.com/jobs/view/${posting}/` };
   if (/(^|\.)linkedin\.com$/i.test(host))
     return {
       problem:
-        "Herald does not fill in LinkedIn's own Easy Apply, which can get an account restricted. Press Apply on LinkedIn; when it leads to the company's site, paste that address here",
+        "Paste the address of the job itself (linkedin.com/jobs/view/…), or of the company's form",
     };
   return { url: url.href };
 }

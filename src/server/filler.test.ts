@@ -66,6 +66,9 @@ const PAGES: Record<string, string> = {
       s.onclick = () => (l.hidden = false); s.onblur = () => setTimeout(() => (l.hidden = true), 50);
       l.onclick = () => { s.value = 'Female'; l.hidden = true; };
       n.onblur = () => (n.value = n.value || 'Someone');</script>`,
+  "/hangs": `<a href="/slow-tab" target="_blank">Apply now</a>`,
+  "/slow-tab": `<label>Email *<input name="email"></label><button>Submit</button><iframe src="/never" width="300" height="200"></iframe>`,
+  "/closed": `<h1>Backend Engineer</h1><p>This job posting is closed.</p><button>Share</button>`,
   "/upload": `<form><div id="up"><span>Resume *</span><input type="file"></div><label>Name *<input></label><button>Submit</button></form>
     <script>const up = document.querySelector('#up'), file = up.querySelector('input');
       file.onchange = () => { const { name } = file.files[0]; up.innerHTML = 'Resume *';
@@ -93,6 +96,7 @@ beforeAll(async () => {
     port: 0,
     async fetch(request) {
       const { pathname } = new URL(request.url);
+      if (pathname === "/never") await Bun.sleep(60_000);
       if (request.method === "POST") {
         const form = await request.formData().catch(() => null);
         received.push(
@@ -346,6 +350,17 @@ test("says so when the page holds something other than your answer", async () =>
   filler.edit(state.step);
   state = await approve({ Name: null });
   expect(state.fields[0]).toMatchObject({ filled: false, problem: "The page still has “Someone”" });
+}, 60_000);
+
+test("a part of the page that never loads holds nothing up", async () => {
+  await open("/hangs");
+  const state = await press("Apply now");
+  expect(shown(state)).toEqual({ Email: "ana@example.com" });
+}, 60_000);
+
+test("says when the opening is closed", async () => {
+  const state = await open("/closed");
+  expect(state.says).toEqual({ text: "This job posting is closed.", good: false });
 }, 60_000);
 
 test("waits for a file to be taken, also when its button goes away", async () => {

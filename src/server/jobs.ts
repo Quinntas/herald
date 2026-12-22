@@ -1,5 +1,6 @@
 import type { Job, JobSource, JobTags, Poster, Settings } from "../core/types.ts";
 import { linkedinQuery } from "../core/boolean.ts";
+import { wrongMailbox } from "../core/mailbox.ts";
 import { offField } from "../core/field.ts";
 import { homeOf, placeOf, reachOf, type Home } from "../core/places.ts";
 import { formIn, SMALL, tagsFrom } from "../core/tags.ts";
@@ -90,6 +91,10 @@ const realDomain = (email: string) => {
   const tld = email.split(".").pop() ?? "";
   return tld.length === 2 || TLDS.has(tld);
 };
+
+/** The addresses in a posting that take applications. */
+export const applyEmails = (text: string) =>
+  extractEmails(text).filter((email) => !wrongMailbox(email, text));
 
 /** Finds addresses, including the "jobs [at] acme [dot] com" kind people write to dodge bots. */
 export function extractEmails(text: string): string[] {
@@ -1068,7 +1073,7 @@ export function relevance(found: Found, settings: Settings): number {
       if (word.length > 2 && title.includes(word)) score += 3;
   }
   if (/senior|staff|lead|principal|founding/i.test(found.title)) score += 4;
-  if ((found.emails ?? extractEmails(found.description)).length) score += 6;
+  if ((found.emails ?? applyEmails(found.description)).length) score += 6;
   return score;
 }
 
@@ -1089,7 +1094,7 @@ export function whyNot(
 }
 
 export function toJob(found: Found): Job {
-  const emails = found.emails?.length ? found.emails : extractEmails(found.description);
+  const emails = found.emails?.length ? found.emails : applyEmails(found.description);
   return {
     id: `${found.source}:${found.externalId}`,
     source: found.source,

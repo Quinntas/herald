@@ -38,7 +38,8 @@ import {
   type ApplyWay,
   type JobSort,
 } from "@core/openings.ts";
-import { formAddress } from "@core/fill.ts";
+import { applyAddress } from "@core/apply.ts";
+import { recipientProblem } from "@core/mailbox.ts";
 import { siteLabel, siteOf, TAG_LABEL, tagsOf, tagText, type Tag } from "@core/tags.ts";
 import { act, api, copyAndOpen, useSnapshot } from "../lib/data.ts";
 import { flushAll, useAutoGrow, useDraft } from "../lib/hooks.ts";
@@ -518,12 +519,10 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
     await act(path, body, done);
     setBusy(null);
   };
-  const applyAt = job.form?.url ?? job.url;
-  // LinkedIn's own Easy Apply is left alone, and Strider has its form in Herald already.
+  // Not when applying is a comment or a message, or only through LinkedIn's own Easy Apply.
   const canFill =
-    !job.strider &&
     !["applied", "sent", "dismissed"].includes(job.status) &&
-    "url" in formAddress(applyAt);
+    applyAddress(job, description ?? job.excerpt) !== null;
   const byEmail = job.emails.length > 0 && job.status !== "dismissed";
   // Anyone can be written to on LinkedIn, so every open job has this one.
   // On Strider it goes through their form.
@@ -602,6 +601,11 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
             <span className="font-medium">How to apply:</span> {job.how}
           </p>
         )}
+        {job.easyApply && !canFill && (
+          <p className="mt-2 text-13 text-soft">
+            Only takes LinkedIn's Easy Apply, which is yours to do on LinkedIn.
+          </p>
+        )}
         <div className="mt-3 flex flex-wrap items-center gap-1.5">
           <Button size="sm" onClick={() => window.open(job.url, "_blank", "noopener")}>
             <ExternalLink /> Open posting
@@ -618,16 +622,17 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
           {canFill && (
             <Button
               size="sm"
+              variant={job.emails.length ? "plain" : "primary"}
               disabled={busy !== null}
               onClick={async () => {
                 if (snapshot.filling?.jobId === job.id)
                   return navigate(href("/jobs", { tab: "fill" }));
                 setBusy("fill");
-                await openForm(applyAt, job.id);
+                await openForm({ jobId: job.id });
                 setBusy(null);
               }}
             >
-              <PencilLine /> Fill in the form
+              <PencilLine /> {busy === "fill" ? "Finding the form…" : "Fill in the form"}
             </Button>
           )}
           {!job.reminder && job.status !== "dismissed" && (
@@ -769,6 +774,7 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
           {job.email ? (
             <Composer
               job={job}
+              posting={description ?? job.excerpt}
               email={job.email}
               snapshot={snapshot}
               busy={busy}
@@ -960,6 +966,7 @@ function MessageComposer({
 
 function Composer({
   job,
+  posting,
   email,
   snapshot,
   busy,
@@ -967,6 +974,7 @@ function Composer({
   onSend,
 }: {
   job: Job;
+  posting: string;
   email: ApplicationEmail;
   snapshot: Snapshot;
   busy: string | null;
@@ -979,6 +987,7 @@ function Composer({
   const patch = (change: Partial<ApplicationEmail>) => draft.set({ ...draft.value, ...change });
   const cvs = snapshot.settings.cvs;
   const google = snapshot.connections.google;
+  const problem = locked ? null : recipientProblem(draft.value.to, posting);
   return (
     <div className="space-y-3">
       <div className="grid gap-3 sm:grid-cols-2">
@@ -987,6 +996,7 @@ function Composer({
             <Input
               id={id}
               value={draft.value.to}
+              aria-invalid={Boolean(problem)}
               readOnly={locked}
               onChange={(event) => patch({ to: event.target.value })}
             />
@@ -1009,6 +1019,11 @@ function Composer({
           )}
         </Field>
       </div>
+      {problem && (
+        <p role="alert" className="rounded-xl bg-bad-wash px-3.5 py-2.5 text-13 text-bad">
+          {problem}.
+        </p>
+      )}
       <Field label="Subject">
         {(id) => (
           <Input
@@ -1043,7 +1058,7 @@ function Composer({
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <Button
             variant="primary"
-            disabled={busy !== null || !google.connected}
+            disabled={busy !== null || !google.connected || problem !== null}
             onClick={async () => {
               await flushAll();
               onSend();

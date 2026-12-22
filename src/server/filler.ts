@@ -10,6 +10,7 @@ import {
   isSecret,
   optionFor,
   plainLabel,
+  SAYS_CLOSED,
   SAYS_SENT,
   savedAnswer,
 } from "../core/fill.ts";
@@ -156,12 +157,18 @@ export class Filler {
 
   // ———————————————————————————————————————— opening and closing
 
+  /** Asked before looking for a form, which can take a while. */
+  mustBeFree() {
+    if (this.state && !this.state.closed)
+      throw new TaskError("Another form is open. Finish it or close it first");
+  }
+
   async start({ url, jobId }: { url: string; jobId: string | null }) {
     const job = jobId ? (await this.deps.store.job(jobId))?.job : undefined;
     if (jobId && !job) throw new TaskError("That job no longer exists");
     if (this.state?.closed) await this.close();
     await this.closing;
-    if (this.state) throw new TaskError("Another form is open. Finish it or close it first");
+    this.mustBeFree();
     const id = crypto.randomUUID();
     this.about = "";
     this.state = {
@@ -310,7 +317,7 @@ export class Filler {
   /** Reads until the page stops changing, since most forms are drawn after the page has loaded. */
   private async settled(): Promise<View> {
     const window = this.mustWindow();
-    await window.page.waitForLoadState("domcontentloaded").catch(() => {});
+    await window.page.waitForLoadState("domcontentloaded", { timeout: 15_000 }).catch(() => {});
     const started = Date.now();
     let last = "";
     let calm = 0;
@@ -370,6 +377,8 @@ export class Filler {
     const line = sent && view.text.split("\n").find((item) => item.includes(sent[0]));
     // A form still on the page may only be thanking you for your interest.
     const good = Boolean(line) && !view.spots.some((spot) => spot.required);
+    const over = view.spots.length ? undefined : view.text.split("\n").find((it) => SAYS_CLOSED.test(it)); // prettier-ignore
+    if (!good && over) view.alerts.unshift(over.trim());
     return {
       says: good
         ? { text: (line ?? "").trim().slice(0, 300), good: true }

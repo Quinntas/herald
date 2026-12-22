@@ -23,6 +23,8 @@ import { PeoplePanel } from "./inbox-people.tsx";
 import { SsiPanel } from "./inbox-ssi.tsx";
 
 const DAY = 86_400_000;
+/** Applications shown under "Waiting for you". The rest are in Jobs, so the page stays short. */
+const FEW = 5;
 
 function greeting() {
   const hour = new Date().getHours();
@@ -270,11 +272,11 @@ export function Inbox() {
   );
   const jobsWaiting = jobs.filter((job) => job.status === "drafted" || job.status === "failed");
   const news = jobs.filter(hasNews);
-  const total =
-    postsWaiting.length +
-    commentsWaiting.length +
-    jobsWaiting.filter((job) => !hasNews(job)).length +
-    news.length;
+  // The ones with a deadline come first, so a short list never hides one.
+  const applications = jobsWaiting
+    .filter((job) => !hasNews(job))
+    .toSorted((a, b) => (a.strider?.deadline ?? Infinity) - (b.strider?.deadline ?? Infinity) || 0);
+  const total = postsWaiting.length + commentsWaiting.length + applications.length + news.length;
 
   const toMeet = snapshot.people.items.some((item) => item.status === "open");
 
@@ -330,7 +332,7 @@ export function Inbox() {
       title={`${greeting()}${settings.profile.name ? `, ${settings.profile.name.split(" ")[0]}` : ""}`}
       lead={
         total
-          ? `${total} ${total === 1 ? "thing waits" : "things wait"} for you. Everything else runs on its own.`
+          ? `${total} ${total === 1 ? "thing waits" : "things wait"} for you${toMeet ? ", and your People list for today is below" : ""}. Everything else runs on its own.`
           : toMeet
             ? "Nothing to approve. Your People list for today is below."
             : "Nothing waits for you. Herald keeps going on its own."
@@ -413,28 +415,35 @@ export function Inbox() {
                     {item.target.title || item.target.author}
                   </Waiting>
                 ))}
-                {jobsWaiting
-                  .filter((job) => !hasNews(job))
-                  .map((job) => (
-                    <Waiting
-                      key={job.id}
-                      to={href("/jobs", { id: job.id })}
-                      label={`Application · ${job.company}`}
-                      icon={<Briefcase />}
-                      meta={
-                        <>
-                          {job.strider?.deadline && (
-                            <span className="text-2xs text-warn">
-                              closes {when(job.strider.deadline, now)}
-                            </span>
-                          )}
-                          <JobStatusPill job={job} />
-                        </>
-                      }
-                    >
-                      {job.title}
-                    </Waiting>
-                  ))}
+                {applications.slice(0, FEW).map((job) => (
+                  <Waiting
+                    key={job.id}
+                    to={href("/jobs", { id: job.id })}
+                    label={`Application · ${job.company}`}
+                    icon={<Briefcase />}
+                    meta={
+                      <>
+                        {job.strider?.deadline && (
+                          <span className="text-2xs text-warn">
+                            closes {when(job.strider.deadline, now)}
+                          </span>
+                        )}
+                        <JobStatusPill job={job} />
+                      </>
+                    }
+                  >
+                    {job.title}
+                  </Waiting>
+                ))}
+                {applications.length > FEW && (
+                  <Link
+                    to="/jobs"
+                    className="flex items-center justify-between px-5 py-3 text-13 text-soft hover:bg-sunken hover:text-ink max-md:min-h-11 max-md:px-4"
+                  >
+                    See all {applications.length} applications in Jobs
+                    <ArrowRight className="size-4" />
+                  </Link>
+                )}
               </div>
             )}
           </Panel>

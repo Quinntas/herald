@@ -55,11 +55,11 @@ export function JobSettings() {
             label="Time on LinkedIn per scan"
             value={value.linkedinMinutes}
             min={0}
-            max={60}
-            step={5}
+            max={15}
+            step={0.5}
             format={(v) => (v ? `${v} min` : "Skip LinkedIn")}
             onChange={(linkedinMinutes) => patch({ linkedinMinutes })}
-            hint="Hiring posts first, then LinkedIn Jobs. Herald reads at a steady pace, and faster when its Firefox is signed in."
+            hint="At most. After the first scan Herald only reads what is new, and stops when there is no more. Much faster when its Firefox is signed in."
           />
         </div>
       </Section>
@@ -121,6 +121,28 @@ export function JobSettings() {
         </div>
       </Section>
 
+      <Section
+        title="Startups and small companies"
+        note="Two more steps in each scan. What they find is tagged in the list, with the equity and team size when the posting gives them."
+        state={jobs.state}
+      >
+        <div className="space-y-5">
+          <Toggle
+            label="Startups looking for their first engineers"
+            checked={value.startups}
+            onChange={(startups) => patch({ startups })}
+            hint="Founding engineer searches on LinkedIn, its posts and Himalayas, and Y Combinator's newest companies that are hiring."
+          />
+          <Toggle
+            label="Small companies"
+            checked={value.small}
+            onChange={(small) => patch({ small })}
+            hint="Small teams on LinkedIn and its posts, and Y Combinator companies of up to 50 people."
+          />
+          <TagJobs snapshot={snapshot} />
+        </div>
+      </Section>
+
       <Section title="Where to look" state={jobs.state}>
         <div className="grid gap-x-8 sm:grid-cols-2">
           {(Object.keys(SOURCE_LABEL) as JobSource[]).map((source) => (
@@ -140,9 +162,8 @@ export function JobSettings() {
         title="Applications"
         note={
           <>
-            Emails, and LinkedIn messages for hiring posts. Written together when a scan ends, five
-            to a request, so your CV is read once for each five. Your phone, links and signature are
-            in{" "}
+            Emails, and LinkedIn messages for hiring posts. Written when a scan ends. Your phone,
+            links and signature are in{" "}
             <Link to={href("/settings")} className="text-accent-ink hover:underline">
               Settings
             </Link>
@@ -171,11 +192,51 @@ export function JobSettings() {
             onChange={(minScore) => patch({ minScore })}
           />
         </div>
+        <div className="mt-6">
+          <Toggle
+            label="Update applications from Gmail"
+            checked={value.readMail}
+            onChange={(readMail) => patch({ readMail })}
+            hint={
+              snapshot.connections.google.canRead ? (
+                "Every two hours, Herald looks for mail from the companies you applied to and Claude reads what it says. Nothing in your mailbox changes."
+              ) : (
+                <>
+                  Herald cannot read your mail yet.{" "}
+                  <Link to="/settings#connections" className="text-warn underline">
+                    Reconnect Google in Settings
+                  </Link>{" "}
+                  and allow it.
+                </>
+              )
+            }
+          />
+        </div>
       </Section>
 
       <StriderSettings snapshot={snapshot} />
 
       <Cvs snapshot={snapshot} />
+    </div>
+  );
+}
+
+/** Jobs from before there were tags, or tagged from their words alone, read by Claude once. */
+function TagJobs({ snapshot }: { snapshot: Snapshot }) {
+  const left = snapshot.jobs.filter(
+    (job) => job.tags?.by === "rules" && job.status !== "dismissed",
+  ).length;
+  const task = snapshot.tasks.tags;
+  if (!left && !task.running) return null;
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <p className="text-13 text-faint">
+        {left} {left === 1 ? "job was" : "jobs were"} tagged from keywords alone. Claude can read
+        them and find what those miss.
+      </p>
+      <Button size="sm" disabled={task.running} onClick={() => void act("run", { task: "tags" })}>
+        {task.running ? "Reading…" : "Tag with Claude"}
+      </Button>
     </div>
   );
 }

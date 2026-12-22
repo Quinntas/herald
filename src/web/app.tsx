@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { Toaster } from "sonner";
+import { hasNews } from "@core/openings.ts";
 import type { Snapshot, TaskName } from "@core/types.ts";
 import {
   act,
@@ -249,7 +250,7 @@ function useBadges(snapshot: Snapshot): Partial<Record<RoutePath, ReactNode>> {
   const onPosts = comments.filter((item) => item.kind === "post").length;
   const onArticles = comments.length - onPosts;
   const jobs = snapshot.jobs.filter(
-    (job) => job.status === "drafted" || job.status === "failed",
+    (job) => job.status === "drafted" || job.status === "failed" || hasNews(job),
   ).length;
   const { connections } = snapshot;
   const expiring =
@@ -619,6 +620,7 @@ function Palette({
               ["jobs", "Scan job boards", "search", Radar, "/jobs"],
               ["applications", "Write applications", "draft apply email message", Mail, "/jobs"],
               ["strider", "Check Strider", "invitations forms apply", ClipboardList, "/jobs"],
+              ["mail", "Check replies", "gmail email answers interview", Mail, "/jobs"],
             ] as const
           ).map(([task, label, also, Icon, page]) => (
             <Command.Item

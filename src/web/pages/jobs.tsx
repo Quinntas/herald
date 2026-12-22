@@ -1,5 +1,7 @@
 import {
   ArrowLeft,
+  Bell,
+  BellRing,
   Briefcase,
   Check,
   ClipboardList,
@@ -7,6 +9,7 @@ import {
   ExternalLink,
   Globe,
   Mail,
+  MailSearch,
   MapPin,
   MessageSquareText,
   Radar,
@@ -16,13 +19,14 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   NOTE_MAX,
   SOURCE_LABEL,
   type ApplicationEmail,
   type Job,
   type JobMessage,
+  type JobSource,
   type Snapshot,
 } from "@core/types.ts";
 import {
@@ -32,8 +36,8 @@ import {
   SORTS,
   type ApplyWay,
   type JobSort,
-  type OpeningKind,
 } from "@core/openings.ts";
+import { siteLabel, siteOf, TAG_LABEL, tagsOf, tagText, type Tag } from "@core/tags.ts";
 import { act, api, report, useSnapshot } from "../lib/data.ts";
 import { flushAll, useAutoGrow, useDraft } from "../lib/hooks.ts";
 import { href, Link, setQuery, useLocation } from "../lib/router.tsx";
@@ -48,11 +52,13 @@ import {
   Input,
   Page,
   Panel,
+  Pill,
   Segmented,
   Select,
   Textarea,
 } from "../ui/kit.tsx";
 import { TaskProgress, WorkProgress } from "../ui/progress.tsx";
+import { ReminderForm, ReminderNotice, Replies } from "./job-followup.tsx";
 import { JobSettings } from "./jobs-settings.tsx";
 import { StriderFormEditor } from "./strider-form.tsx";
 
@@ -68,7 +74,11 @@ const VIEWS: Record<View, (job: Job) => boolean> = {
   dismissed: (job) => job.status === "dismissed",
 };
 
-const KINDS: Record<OpeningKind, string> = { listing: "Listings", post: "Posts" };
+/** "listing" takes in every site that lists jobs, so all but people's own posts on LinkedIn. */
+type PostedOn = JobSource | "listing";
+const postedOn = (job: Job, on: PostedOn) =>
+  on === "listing" ? kindOf(job) === "listing" : siteOf(job) === on;
+const TAGS = Object.keys(TAG_LABEL) as Tag[];
 const WAYS: Record<ApplyWay, string> = {
   form: "Strider form",
   email: "Email",
@@ -83,11 +93,59 @@ const FILTER = "h-8 w-auto min-w-0 flex-auto gap-1 px-2 text-[13px] max-md:text-
 const pick = <T extends string>(known: Record<T, unknown>, value: string | undefined) =>
   value !== undefined && Object.hasOwn(known, value) ? (value as T) : null;
 
+/** The jobs to list, and how many each choice of a filter would show with the others as they are. */
+function sift(
+  jobs: Job[],
+  wanted: {
+    view: View;
+    search: string;
+    on: PostedOn | null;
+    way: ApplyWay | null;
+    tags: Tag[];
+    sort: JobSort;
+  },
+) {
+  const { view, on, way, tags } = wanted;
+  const words = wanted.search.toLowerCase().split(/\s+/).filter(Boolean);
+  const shown = jobs.filter(VIEWS[view] ?? VIEWS.review).filter((job) => {
+    const hay = `${job.title} ${job.company} ${job.location}`.toLowerCase();
+    return words.every((word) => hay.includes(word));
+  });
+  const bySite = (job: Job) => !on || postedOn(job, on);
+  const byWay = (job: Job) => !way || applyWay(job) === way;
+  // With two tags chosen, a job needs both: "startup" and "equity" is a narrower wish.
+  const byTags = (job: Job) => {
+    const has = tagsOf(job);
+    return tags.every((tag) => has.includes(tag));
+  };
+  const list = shown.filter((job) => bySite(job) && byWay(job) && byTags(job));
+  return {
+    list: list.sort(compareJobs[wanted.sort]),
+    sites: Object.groupBy(
+      shown.filter((job) => byWay(job) && byTags(job)),
+      siteOf,
+    ),
+    ways: Object.groupBy(
+      shown.filter((job) => bySite(job) && byTags(job)),
+      applyWay,
+    ),
+    tagged: Object.fromEntries(
+      TAGS.map((tag) => [tag, list.filter((job) => tagsOf(job).includes(tag)).length]),
+    ),
+  };
+}
+
 export function Jobs() {
   const snapshot = useSnapshot();
   const { query } = useLocation();
   const view = (query.view as View | undefined) ?? "review";
-  const kind = pick(KINDS, query.kind);
+  // Links from before there was a filter by site used ?kind=post.
+  const on: PostedOn | null =
+    query.on === "listing" || query.kind === "listing"
+      ? "listing"
+      : pick(SOURCE_LABEL, query.kind === "post" ? "linkedin-posts" : query.on);
+  const wanted = (query.tags ?? "").split(",");
+  const tags = TAGS.filter((tag) => wanted.includes(tag));
   const way = pick(WAYS, query.apply);
   const sort = pick(SORTS, query.sort) ?? "suggested";
   const [search, setSearch] = useState("");
@@ -99,22 +157,12 @@ export function Jobs() {
     (job) => job.status === "new" && reachable(job) && (job.score ?? 0) >= minScore,
   ).length;
 
-  const { list, kinds, ways } = useMemo(() => {
-    const words = search.toLowerCase().split(/\s+/).filter(Boolean);
-    const shown = snapshot.jobs.filter(VIEWS[view] ?? VIEWS.review).filter((job) => {
-      const hay = `${job.title} ${job.company} ${job.location}`.toLowerCase();
-      return words.every((word) => hay.includes(word));
-    });
-    // Each filter counts what it would show with the other one as it is.
-    const ofKind = shown.filter((job) => !kind || kindOf(job) === kind);
-    const ofWay = shown.filter((job) => !way || applyWay(job) === way);
-    return {
-      list: ofKind.filter((job) => !way || applyWay(job) === way).sort(compareJobs[sort]),
-      kinds: Object.groupBy(ofWay, kindOf),
-      ways: Object.groupBy(ofKind, applyWay),
-    };
-  }, [snapshot.jobs, view, search, kind, way, sort]);
-  const filtered = Boolean(search.trim() || kind || way);
+  const { list, sites, ways, tagged } = sift(snapshot.jobs, { view, search, on, way, tags, sort });
+  const filtered = Boolean(search.trim() || on || way || tags.length);
+  const siteCount = (site: JobSource) => sites[site]?.length ?? 0;
+  const listings = (Object.keys(sites) as JobSource[])
+    .filter((site) => site !== "linkedin-posts")
+    .reduce((sum, site) => sum + siteCount(site), 0);
 
   const selected = query.id ? snapshot.jobs.find((job) => job.id === query.id) : undefined;
   const counts = Object.fromEntries(
@@ -167,16 +215,20 @@ export function Jobs() {
           </div>
           <div className="mb-3 flex gap-2">
             <Select
-              label="Where it was found"
-              className={cx(FILTER, kind && "border-accent")}
-              value={kind ?? "all"}
-              onChange={(next) => setQuery({ kind: next === "all" ? null : next })}
+              label="Where it is posted"
+              className={cx(FILTER, on && "border-accent")}
+              value={on ?? "all"}
+              onChange={(next) => setQuery({ on: next === "all" ? null : next, kind: null })}
               options={[
-                { value: "all", label: "All types" },
-                ...(Object.keys(KINDS) as OpeningKind[]).map((key) => ({
-                  value: key,
-                  label: `${KINDS[key]} (${kinds[key]?.length ?? 0})`,
-                })),
+                { value: "all", label: "Any site" },
+                { value: "listing", label: `All job boards (${listings})` },
+                ...(Object.keys(SOURCE_LABEL) as JobSource[])
+                  .filter((site) => siteCount(site) > 0 || site === on)
+                  .sort((a, b) => siteCount(b) - siteCount(a))
+                  .map((site) => ({
+                    value: site,
+                    label: `${SOURCE_LABEL[site]} (${siteCount(site)})`,
+                  })),
               ]}
             />
             <Select
@@ -203,6 +255,28 @@ export function Jobs() {
               }))}
             />
           </div>
+          <div role="group" aria-label="Tags" className="mb-3 flex flex-wrap gap-1.5">
+            {TAGS.map((tag) => {
+              const chosen = tags.includes(tag);
+              return (
+                <button
+                  key={tag}
+                  type="button"
+                  aria-pressed={chosen}
+                  onClick={() => {
+                    const next = chosen ? tags.filter((other) => other !== tag) : [...tags, tag];
+                    setQuery({ tags: next.length ? next.join(",") : null });
+                  }}
+                  className={cx(
+                    "inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-2xs font-medium whitespace-nowrap text-soft hover:text-ink max-md:h-9",
+                    chosen && "border-accent bg-accent-wash text-accent-ink",
+                  )}
+                >
+                  {TAG_LABEL[tag]} <span className="tab opacity-70">{tagged[tag] ?? 0}</span>
+                </button>
+              );
+            })}
+          </div>
           {list.length === 0 ? (
             <Panel>
               <Empty icon={<Briefcase />} title={filtered ? "No matches" : "Nothing here"}>
@@ -211,7 +285,7 @@ export function Jobs() {
                     size="sm"
                     onClick={() => {
                       setSearch("");
-                      setQuery({ kind: null, apply: null });
+                      setQuery({ on: null, kind: null, apply: null, tags: null });
                     }}
                   >
                     Clear filters
@@ -268,6 +342,14 @@ export function Jobs() {
               <ClipboardList /> {snapshot.tasks.strider.running ? "Checking…" : "Check Strider"}
             </Button>
           )}
+          {snapshot.connections.google.canRead && (
+            <Button
+              disabled={snapshot.tasks.mail.running}
+              onClick={() => void act("run", { task: "mail" })}
+            >
+              <MailSearch /> {snapshot.tasks.mail.running ? "Reading…" : "Check replies"}
+            </Button>
+          )}
           <Button
             variant="primary"
             disabled={task.running}
@@ -287,6 +369,8 @@ export function Jobs() {
       <TaskProgress name="jobs" />
       <TaskProgress name="applications" />
       <TaskProgress name="strider" />
+      <TaskProgress name="mail" />
+      <TaskProgress name="tags" />
       {query.tab === "settings" ? <JobSettings /> : openings}
     </Page>
   );
@@ -358,18 +442,60 @@ function JobRow({
             </span>
           )}
           <span className="text-2xs text-faint">
-            {SOURCE_LABEL[job.source]} · {when(job.postedAt ?? job.foundAt)}
+            {siteLabel(job)} · {when(job.postedAt ?? job.foundAt)}
           </span>
           {job.strider?.deadline && ["new", "drafted", "failed"].includes(job.status) && (
             <span className="text-2xs text-warn">closes {when(job.strider.deadline)}</span>
           )}
+          {job.reminder && (
+            <span
+              className={cx(
+                "inline-flex items-center gap-1 text-2xs",
+                job.reminder.due ? "font-medium text-accent-ink" : "text-soft",
+              )}
+            >
+              {job.reminder.due ? <BellRing className="size-3" /> : <Bell className="size-3" />}
+              {job.reminder.due?.why === "accepted"
+                ? "Accepted"
+                : job.reminder.due
+                  ? "Reminder"
+                  : job.reminder.at
+                    ? when(job.reminder.at)
+                    : "Waiting to connect"}
+            </span>
+          )}
         </div>
+        <JobTagPills job={job} className="mt-1.5" />
       </div>
     </Link>
   );
 }
 
+const TAG_TONE: Record<Tag, "accent" | "good" | "warn" | "quiet"> = {
+  founding: "accent",
+  equity: "good",
+  startup: "warn",
+  small: "quiet",
+};
+
+/** What stands out about the company and the offer. Each has its own colour and its own words. */
+function JobTagPills({ job, className }: { job: Job; className?: string }) {
+  const { tags } = job;
+  const shown = tagsOf(job);
+  if (!tags || !shown.length) return null;
+  return (
+    <div className={cx("flex flex-wrap gap-1", className)}>
+      {shown.map((tag) => (
+        <Pill key={tag} tone={TAG_TONE[tag]}>
+          {tagText(tag, tags)}
+        </Pill>
+      ))}
+    </div>
+  );
+}
+
 function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
+  const [reminding, setReminding] = useState(false);
   const [description, setDescription] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -431,20 +557,21 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
             <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-13 text-soft">
               <span className="font-medium text-ink">{job.company}</span>
               {job.location && (
-                <span className="inline-flex items-center gap-1">
-                  <MapPin className="size-3.5" />
-                  {job.location}
+                <span className="inline-flex max-w-full items-center gap-1" title={job.location}>
+                  <MapPin className="size-3.5 shrink-0" />
+                  <span className="line-clamp-1">{job.location}</span>
                 </span>
               )}
               {job.remote && <span>Remote</span>}
               {job.salary && <span>{job.salary}</span>}
               <span className="text-faint">
-                {SOURCE_LABEL[job.source]}, {job.postedAt ? shortDate(job.postedAt) : "recent"}
+                {siteLabel(job)}, {job.postedAt ? shortDate(job.postedAt) : "recent"}
               </span>
             </div>
           </div>
           <Score score={job.score} />
         </div>
+        <JobTagPills job={job} className="mt-2.5" />
         {job.fit && <p className="mt-2.5 text-13 text-soft">{job.fit}</p>}
         {job.poster && (
           <p className="mt-2.5 text-13 text-soft">
@@ -469,6 +596,20 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
           <Button size="sm" onClick={() => window.open(job.url, "_blank", "noopener")}>
             <ExternalLink /> Open posting
           </Button>
+          {job.form && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => window.open(job.form?.url, "_blank", "noopener")}
+            >
+              <ExternalLink /> Form on {job.form.name}
+            </Button>
+          )}
+          {!job.reminder && job.status !== "dismissed" && (
+            <Button size="sm" variant="ghost" onClick={() => setReminding(!reminding)}>
+              <Bell /> Remind me
+            </Button>
+          )}
           {job.status !== "applied" && job.status !== "sent" && (
             <Button
               size="sm"
@@ -507,6 +648,14 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
             </Button>
           )}
         </div>
+        {reminding ? (
+          <ReminderForm job={job} snapshot={snapshot} onClose={() => setReminding(false)} />
+        ) : (
+          job.reminder && (
+            <ReminderNotice job={job} reminder={job.reminder} onEdit={() => setReminding(true)} />
+          )
+        )}
+        {(job.status === "applied" || job.status === "sent") && <Replies job={job} />}
         <div
           role="tablist"
           className="mt-3 -mx-5 flex gap-5 border-b px-5 max-md:-mx-4 max-md:px-4"
@@ -643,6 +792,7 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
               job={job}
               message={job.message}
               busy={busy !== null}
+              onRemind={job.reminder || reminding ? undefined : () => setReminding(true)}
               onRedraft={() =>
                 void run("message", "job/draft", { id: job.id, only: "message" }, "New draft ready")
               }
@@ -681,11 +831,14 @@ function MessageComposer({
   job,
   message,
   busy,
+  onRemind,
   onRedraft,
 }: {
   job: Job;
   message: JobMessage;
   busy: boolean;
+  /** Opens the reminder, when there is none yet. */
+  onRemind?: () => void;
   onRedraft: () => void;
 }) {
   const { body, note } = message;
@@ -758,6 +911,11 @@ function MessageComposer({
         {!connected && (
           <Button disabled={long} onClick={() => void copyAndOpen(draft.value.note)}>
             <Copy /> Copy note
+          </Button>
+        )}
+        {!connected && onRemind && (
+          <Button onClick={onRemind}>
+            <Bell /> Tell me when they accept
           </Button>
         )}
         {!message.sentAt && (

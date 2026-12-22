@@ -25,6 +25,11 @@ export function applyWay(job: Pick<Job, "emails" | "poster" | "how" | "strider">
   return job.poster ? "message" : "site";
 }
 
+/** Something happened since you applied: a reminder is due, or they wrote back. */
+export const hasNews = (job: Pick<Job, "reminder" | "replies">) =>
+  Boolean(job.reminder?.due) ||
+  Boolean(job.replies?.some((reply) => !reply.seen && reply.kind !== "received"));
+
 export const SORTS = {
   suggested: "Suggested",
   score: "Best score",
@@ -40,6 +45,7 @@ const best = (a: Job, b: Job) => (b.score ?? -1) - (a.score ?? -1);
 
 /** Ready-to-send first, then the best matches, with a lead for the ones with someone to write to. */
 const rank = (job: Job) =>
+  (hasNews(job) ? 2000 : 0) +
   (job.status === "drafted" || job.status === "failed" ? 1000 : 0) +
   (job.emails.length || job.poster || job.strider ? 30 : 0) +
   (job.score ?? 0);

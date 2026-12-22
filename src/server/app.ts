@@ -2,7 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
-import { STYLE_NAMES, type Card, type Settings } from "../core/types.ts";
+import { REPLY_KINDS, STYLE_NAMES, type Card, type Settings } from "../core/types.ts";
 import { Auth, AuthError, type AuthState } from "./auth.ts";
 import { BrowserError, type Browsers } from "./browser.ts";
 import { sessionFromLiAt, type SessionCookie } from "./firefox.ts";
@@ -141,12 +141,15 @@ const settingsSchema: z.ZodType<Partial<Settings>> = z
       searches: z.array(text(400)).max(30),
       postSearches: z.array(text(200)).max(20),
       maxAgeWeeks: z.number().int().min(1).max(12),
-      linkedinMinutes: z.number().int().min(0).max(120),
+      linkedinMinutes: z.number().min(0).max(120),
       locations: words,
       remoteOnly: z.boolean(),
       minScore: z.number().int().min(0).max(100),
       autoDraft: z.number().int().min(0).max(30),
       exclude: words,
+      startups: z.boolean(),
+      small: z.boolean(),
+      readMail: z.boolean(),
       sources: z.object({
         linkedin: z.boolean(),
         "linkedin-posts": z.boolean(),
@@ -159,6 +162,7 @@ const settingsSchema: z.ZodType<Partial<Settings>> = z
         workingnomads: z.boolean(),
         getonbrd: z.boolean(),
         arbeitnow: z.boolean(),
+        yc: z.boolean(),
         strider: z.boolean(),
       }),
     }),
@@ -679,6 +683,32 @@ export function createApp(options: AppOptions) {
         await tasks.setJobStatus(input.id, input.status);
         return ok();
       }
+
+      case "POST /api/job/remind": {
+        const input = await body(
+          request,
+          z.object({
+            id,
+            reminder: z
+              .object({
+                note: text(500),
+                at: z.number().int().positive().nullable(),
+                accept: z.object({ name: text(120), url: text(300) }).nullable(),
+              })
+              .nullable(),
+          }),
+        );
+        await tasks.setReminder(input.id, input.reminder);
+        return ok();
+      }
+      case "POST /api/job/stage": {
+        const input = await body(request, z.object({ id, stage: z.enum(REPLY_KINDS).nullable() }));
+        await tasks.setStage(input.id, input.stage);
+        return ok();
+      }
+      case "POST /api/job/seen":
+        await tasks.markSeen((await body(request, z.object({ id }))).id);
+        return ok();
 
       case "POST /api/cv/upload": {
         const name = (query.get("name") ?? "").replace(/[\\/:*?"<>|]/g, "_").slice(0, 160);

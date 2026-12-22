@@ -112,12 +112,15 @@ export const DEFAULT_SETTINGS: Settings = {
       "vaga backend PJ",
     ],
     maxAgeWeeks: 3,
-    linkedinMinutes: 20,
+    linkedinMinutes: 1.5,
     locations: ["Worldwide", "Brazil", "European Union"],
     remoteOnly: true,
     minScore: 60,
     autoDraft: 5,
     exclude: ["intern", "junior", "on-site only"],
+    startups: true,
+    small: true,
+    readMail: true,
     sources: {
       linkedin: true,
       "linkedin-posts": true,
@@ -130,6 +133,7 @@ export const DEFAULT_SETTINGS: Settings = {
       workingnomads: true,
       getonbrd: true,
       arbeitnow: false,
+      yc: true,
       // Does nothing until Herald's Firefox is signed in there.
       strider: true,
     },
@@ -148,6 +152,9 @@ export const TASKS: TaskName[] = [
   "jobs",
   "applications",
   "strider",
+  "mail",
+  "connections",
+  "tags",
   "activity",
 ];
 
@@ -166,6 +173,15 @@ export function engageSettings(saved: Partial<Settings>): Settings["engage"] {
     article: { ...d.article, ...shared, ...old.article },
   };
 }
+
+/**
+ * LinkedIn used to be read for 20 minutes a scan. The same is now done in a minute and a half, so
+ * a time saved back then, never changed from the default, becomes the new default.
+ */
+const scanTime = (saved: Partial<Settings["jobs"]> | undefined) =>
+  saved?.linkedinMinutes === 20 && saved.startups === undefined
+    ? { linkedinMinutes: DEFAULT_SETTINGS.jobs.linkedinMinutes }
+    : {};
 
 const IDLE: TaskState = { last: null, next: null, running: false, message: null, ok: null };
 
@@ -247,6 +263,7 @@ export class Store {
       jobs: {
         ...d.jobs,
         ...saved.jobs,
+        ...scanTime(saved.jobs),
         sources: { ...d.jobs.sources, ...saved.jobs?.sources },
       },
       strider: { ...d.strider, ...saved.strider },
@@ -344,6 +361,38 @@ export class Store {
   async jobsWith(...statuses: Job["status"][]): Promise<Job[]> {
     const rows = await this.db.select().from(t.jobs).where(inArray(t.jobs.status, statuses));
     return rows.map((row) => row.data);
+  }
+
+  /** Jobs with a reminder on them, whatever their status. */
+  async jobsToRemind(): Promise<Job[]> {
+    const rows = await this.db
+      .select({ data: t.jobs.data })
+      .from(t.jobs)
+      .where(sql`json_type(${t.jobs.data}, '$.reminder') = 'object'`);
+    return rows.map((row) => row.data);
+  }
+
+  /** Jobs whose tags are missing, or came from the words alone, with their descriptions. */
+  async jobsToTag(by: "missing" | "rules"): Promise<{ job: Job; description: string }[]> {
+    const rows = await this.db
+      .select()
+      .from(t.jobs)
+      .where(
+        by === "missing"
+          ? sql`json_type(${t.jobs.data}, '$.tags') is null`
+          : sql`json_extract(${t.jobs.data}, '$.tags.by') = 'rules' and ${t.jobs.status} <> 'dismissed'`,
+      );
+    return rows.map((row) => ({ job: row.data, description: row.description }));
+  }
+
+  /** Many jobs at once, in one go, so open tabs hear about it a single time. */
+  async saveJobs(jobs: Job[]) {
+    if (!jobs.length) return;
+    await this.db.transaction(async (tx) => {
+      for (const job of jobs)
+        await tx.update(t.jobs).set({ data: job }).where(eq(t.jobs.id, job.id));
+    });
+    this.changed();
   }
 
   async saveActivity(items: ActivityItem[]) {

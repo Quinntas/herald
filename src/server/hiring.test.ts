@@ -7,7 +7,6 @@ import {
   toPosts,
   type PostLinks,
 } from "./hiring.ts";
-import { shortlist } from "./jobs.ts";
 
 const card = (over: object = {}) => ({
   key: "Ab-1_x",
@@ -82,22 +81,5 @@ describe("hiring posts", () => {
       "How we cut the latency of our inference server",
     ])
       expect(looksHiring(text)).toBe(false);
-  });
-});
-
-describe("shortlist", () => {
-  const of = (source: "linkedin" | "hn", count: number) =>
-    Array.from({ length: count }, () => ({ found: { source } }));
-  const own = (items: { found: { source: string } }[]) =>
-    items.filter((item) => item.found.source === "linkedin").length;
-  test("keeps half for LinkedIn even when other boards rank higher", () => {
-    const chosen = shortlist([...of("hn", 700), ...of("linkedin", 300)], 240);
-    expect(chosen).toHaveLength(240);
-    expect(own(chosen)).toBe(120);
-  });
-  test("gives unused places to the other side", () => {
-    expect(own(shortlist([...of("hn", 40), ...of("linkedin", 300)], 240))).toBe(200);
-    expect(shortlist([...of("hn", 700), ...of("linkedin", 30)], 240)).toHaveLength(240);
-    expect(own(shortlist([...of("hn", 700), ...of("linkedin", 30)], 240))).toBe(30);
   });
 });

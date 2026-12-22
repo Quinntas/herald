@@ -7,6 +7,7 @@ import type {
   EngageKind,
   FormAnswer,
   Job,
+  JobTags,
   Post,
   PostImage,
   PostStyle,
@@ -14,6 +15,8 @@ import type {
   PostVariant,
   PrivacyFlag,
   Progress,
+  Reminder,
+  ReplyKind,
   Run,
   Settings,
   StriderForm,
@@ -22,6 +25,8 @@ import type {
   TaskState,
 } from "../core/types.ts";
 import { pageName } from "../core/follow.ts";
+import { homeOf, reachOf, type Home } from "../core/places.ts";
+import { formIn, NO_TAGS, SMALL, tagsFrom as signsIn } from "../core/tags.ts";
 import {
   answered,
   answerProblems,
@@ -41,21 +46,32 @@ import { CV_DIR, cvText } from "./cv.ts";
 import { DATA_DIR } from "./db/client.ts";
 import { discover, opening } from "./discover.ts";
 import { readDiscussion } from "./discussion.ts";
+import { FollowUps, profileKey } from "./followups.ts";
 import type { Google } from "./google.ts";
-import { FEED_URL, looksHiring, postRank, postSearchUrl, type FeedPost } from "./hiring.ts";
+import {
+  FEED_URL,
+  looksHiring,
+  postRank,
+  postSearchUrl,
+  SMALL_POSTS,
+  STARTUP_POSTS,
+  type FeedPost,
+} from "./hiring.ts";
 import {
   extractEmails,
   FETCHERS,
   linkedin as linkedinJobs,
   relevance,
-  shortlist,
   toJob,
+  whyNot,
   type Found,
+  type LinkedinResult,
   type ListingProgress,
 } from "./jobs.ts";
 import { NeedsBrowser, type LinkedIn } from "./linkedin.ts";
 import type { Llm } from "./llm.ts";
 import { LinkedInBusy, type Listed } from "./pages.ts";
+import { limiter, pool } from "./pool.ts";
 import { scanText } from "./privacy.ts";
 import { photoDataUri } from "./profile.ts";
 import {
@@ -65,6 +81,7 @@ import {
   commentSchema,
   formPrompt,
   formSchema,
+  gist,
   hiringPostsPrompt,
   hiringPostsSchema,
   hiringReadPrompt,
@@ -80,6 +97,8 @@ import {
   scoreSchema,
   takeawayPrompt,
   takeawaySchema,
+  tagsPrompt,
+  tagsSchema,
   type PostDraft,
 } from "./prompts.ts";
 import { TASKS, type Store } from "./store.ts";
@@ -95,9 +114,19 @@ import {
   type StriderProfile,
 } from "./strider.ts";
 
+/** Founding roles, startups and small companies hire the most, so Claude reads those first. */
+export function headStart(found: Found, { jobs }: Settings): number {
+  const tags = { ...signsIn(found), ...found.tags };
+  const small = tags.people !== null && tags.people <= SMALL;
+  return (jobs.startups && tags.founding ? 8 : 0) + (jobs.startups && tags.startup ? 8 : 0) + (jobs.small && small ? 6 : 0); // prettier-ignore
+}
+
 /** Postings and hiring posts Claude reads per scan. The rest wait for the next one. */
-const MOST_SCORED = 240;
-const MOST_POSTS = 90;
+const MOST_SCORED = { boards: 150, linkedin: 90 };
+const MOST_POSTS = 75;
+/** Postings to a request, and requests at the same time. */
+const PER_ASK = 12;
+const ASKS = 5;
 
 export const MEDIA_DIR = join(DATA_DIR, "media");
 mkdirSync(MEDIA_DIR, { recursive: true });
@@ -223,6 +252,8 @@ export interface Deps {
   google: Google;
   browsers: Browsers;
   appUrl: string;
+  /** Where a scan keeps what it has done so far. Tests use their own. */
+  scanDir?: string;
 }
 
 const targetFrom = (item: Listed, why: string): Target => ({
@@ -283,7 +314,157 @@ const scanKey = ({ jobs }: Settings) =>
     jobs.remoteOnly,
     jobs.maxAgeWeeks,
     jobs.exclude,
+    jobs.startups,
+    jobs.small,
   ]);
+
+const idOf = (found: Found) => `${found.source}:${found.externalId}`;
+
+const MAIL_EVERY = 2 * HOUR;
+const CONNECTIONS_EVERY = 2 * HOUR;
+
+/** Tabs that read hiring posts at the same time. */
+const POST_TABS = 3;
+
+/** Until when LinkedIn was read to the end, with the settings that were used. */
+interface Covered {
+  key: string;
+  jobs: number | null;
+  posts: number | null;
+}
+
+/** How many days back LinkedIn has to be read, with half a day over for postings that come late. */
+export function windows(before: Covered | null, key: string, maxAgeDays: number, now = Date.now()) {
+  const since = (at: number | null | undefined) =>
+    at && before?.key === key ? Math.min(maxAgeDays, (now - at) / DAY + 0.5) : maxAgeDays;
+  return { jobs: since(before?.jobs), posts: since(before?.posts) };
+}
+
+/** The company and how the posting starts, to know one that was posted again. Null: too short. */
+function sameText({ company, excerpt }: Pick<Job, "company" | "excerpt">): string | null {
+  const start = excerpt.replace(/\s+/g, " ").trim().slice(0, 220).toLowerCase();
+  return start.length < 160 ? null : `${company.toLowerCase()}|${start}`;
+}
+
+/** What Claude read in the posting, over what its words gave away. A job board's own facts stay. */
+export function readTags(
+  job: Pick<Job, "tags">,
+  read: {
+    signs: ("equity" | "startup" | "founding")[];
+    equity: string | null;
+    people: number | null;
+  },
+): JobTags {
+  const words = job.tags ?? NO_TAGS;
+  const says = (sign: "equity" | "startup" | "founding") => read.signs.includes(sign);
+  const people = read.people && read.people > 0 ? read.people : null;
+  // Only a share of the company: asked for equity, postings also answer with the salary.
+  const equityText = read.equity && /\d\s?%/.test(read.equity) ? clip(read.equity, 40) : null;
+  if (words.by === "site") return { ...words, founding: words.founding || says("founding") };
+  return {
+    founding: says("founding"),
+    // Claude reads the parts that matter; a mention of stock options can be in one left out.
+    equity: words.equity || says("equity"),
+    equityText: words.equityText ?? equityText,
+    startup: says("startup") || says("founding") || words.batch !== null,
+    people: people ?? words.people,
+    batch: words.batch,
+    by: "claude",
+  };
+}
+
+const reachOfPost = (post: FeedPost, { home, settings }: Scan) =>
+  reachOf({ title: "", location: "", description: post.text }, home, settings.jobs.remoteOnly);
+
+/** What the parts of one scan share. */
+interface Scan {
+  settings: Settings;
+  errors: string[];
+  checkpoint: Checkpoint;
+  report: Report;
+  /** Jobs that were here before the scan. */
+  known: Set<string>;
+  cv: string;
+  home: Home | null;
+  /** Company and title of what is being scored, and whether that copy has an email. */
+  roles: Map<string, boolean>;
+  /** Postings already here, by how they start. */
+  texts: Set<string>;
+  matched: number;
+  waiting: number;
+  progress: ScanProgress;
+}
+
+/**
+ * One bar for things that happen at the same time: how much is read, and how much of that Claude
+ * has answered. It never goes back, though matching adds work while it runs.
+ */
+class ScanProgress {
+  good = 0;
+  private readonly parts = new Map<string, { weight: number; done: number }>();
+  private readonly asks = new Set<{ size: number; at: number | null; done: boolean }>();
+  private readonly turn = limiter(ASKS);
+  private step = "Starting";
+  private shown = 0;
+  private readonly timer = setInterval(() => this.show(), 1_000);
+
+  constructor(private readonly report: Report) {}
+
+  expect(part: string, weight: number) {
+    this.parts.set(part, { weight, done: 0 });
+  }
+
+  say(step: string) {
+    this.step = step;
+    this.show();
+  }
+
+  read(part: string, done: number, step?: string) {
+    const known = this.parts.get(part);
+    if (known) known.done = Math.max(known.done, Math.min(1, done));
+    if (step) this.step = step;
+    this.show();
+  }
+
+  /** Waits for a free place, then runs a request to Claude about this many postings. */
+  async ask(size: number, work: () => Promise<void>) {
+    const ask = { size, at: null as number | null, done: false };
+    this.asks.add(ask);
+    await this.turn(async () => {
+      ask.at = Date.now();
+      try {
+        await work();
+      } finally {
+        ask.done = true;
+        this.show();
+      }
+    });
+  }
+
+  private show() {
+    const parts = [...this.parts.values()];
+    const weight = parts.reduce((sum, part) => sum + part.weight, 0);
+    const reading = weight ? parts.reduce((sum, p) => sum + p.weight * p.done, 0) / weight : 1;
+    const asks = [...this.asks];
+    const total = asks.reduce((sum, ask) => sum + ask.size, 0);
+    // Claude says nothing until it is done, so a request counts for more the longer it takes.
+    const answered = asks.reduce((sum, { size, at, done }) => {
+      const part = done ? 1 : at === null ? 0 : 1 - Math.exp((-2 * (Date.now() - at)) / 25_000);
+      return sum + size * part;
+    }, 0);
+    const matching = total ? answered / total : 0;
+    this.shown = Math.max(this.shown, 60 * reading + 28 * matching * reading);
+    const step =
+      reading < 1 || !total
+        ? this.step
+        : `Matching ${total} openings to your profile, ${this.good} good so far`;
+    this.report(this.shown, step);
+  }
+
+  stop() {
+    clearInterval(this.timer);
+  }
+}
 
 /** How long before a deadline Herald says it once more. */
 const REMIND = 12 * HOUR;
@@ -331,7 +512,14 @@ export class Tasks {
   private sending = false;
   private timer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(private readonly deps: Deps) {}
+  private readonly followUps: FollowUps;
+
+  constructor(private readonly deps: Deps) {
+    this.followUps = new FollowUps({
+      ...deps,
+      notify: (settings, subject, text) => this.notify(settings, subject, text),
+    });
+  }
 
   get states() {
     return this.state;
@@ -341,7 +529,7 @@ export class Tasks {
 
   async start() {
     const cut = await this.deps.store.closeRuns();
-    const scan = Checkpoint.state();
+    const scan = Checkpoint.state(this.deps.scanDir);
     this.unfinished =
       scan === "waiting" ||
       (scan === "none" &&
@@ -363,6 +551,7 @@ export class Tasks {
     // Cut short while going out. You approved them, and Strider is asked first whether it has them.
     for (const job of await this.deps.store.jobsWith("sending"))
       if (job.strider) await this.deps.store.saveJob({ ...job, status: "scheduled" });
+    await this.tagByRules();
     await this.plan();
     this.timer = setInterval(() => void this.tick(), 30_000);
     setTimeout(() => void this.tick(), 5_000);
@@ -394,6 +583,14 @@ export class Tasks {
       settings.jobs.sources.strider && this.deps.browsers.strider.signedIn
         ? (this.state.strider.last ?? now - everyStrider + 60_000) + everyStrider
         : null;
+    const { google } = this.deps;
+    this.state.mail.next =
+      settings.jobs.readMail && (await google.canRead())
+        ? (this.state.mail.last ?? now - MAIL_EVERY + 90_000) + MAIL_EVERY
+        : null;
+    this.state.connections.next = (await this.followUps.watching())
+      ? (this.state.connections.last ?? now - CONNECTIONS_EVERY + 60_000) + CONNECTIONS_EVERY
+      : null;
     this.state.activity.next = (this.state.activity.last ?? now - 6 * HOUR + 30_000) + 6 * HOUR;
     for (const name of TASKS) {
       const retry = this.retryAt[name];
@@ -410,6 +607,9 @@ export class Tasks {
         void this.run(name).catch(() => {});
     }
     await this.sendDue().catch((error: unknown) => console.error("[herald] sending failed", error));
+    await this.followUps
+      .remind(now)
+      .catch((error: unknown) => console.error("[herald] reminders failed", error));
   }
 
   private async log(run: Run) {
@@ -476,7 +676,13 @@ export class Tasks {
               ? await this.draftApplications(report)
               : name === "strider"
                 ? await this.checkStrider(report)
-                : await this.refreshActivity(undefined, report);
+                : name === "mail"
+                  ? await this.followUps.checkMail(report)
+                  : name === "connections"
+                    ? await this.followUps.checkConnections()
+                    : name === "tags"
+                      ? await this.tagWithClaude(report)
+                      : await this.refreshActivity(undefined, report);
       delete this.retryAt[name];
       Object.assign(task, { ok: true, message, last: Date.now() });
       Object.assign(run, { ok: true, message });
@@ -1263,176 +1469,126 @@ export class Tasks {
 
   // ———————————————————————————————————————— jobs
 
+  /**
+   * Everything is read at the same time, and Claude starts on each part as soon as it is in: the
+   * boards within seconds, the hiring posts and LinkedIn Jobs when their time is up.
+   */
   async scanJobs(report: Report): Promise<string> {
     const { store, llm } = this.deps;
     const settings = await store.settings();
     const errors: string[] = [];
-    // Every scan looks at the whole window; what was seen before is skipped by id, so a missed
-    // day or a new search still catches up.
-    const maxAgeDays = settings.jobs.maxAgeWeeks * 7;
-    const known = await this.knownIds();
-    const checkpoint = Checkpoint.open(scanKey(settings));
-    this.checkpoint = checkpoint;
-    if (checkpoint.resumed) report(0, "Picking up where the last scan stopped");
-    // LinkedIn takes minutes and the others seconds, so its own pace is most of this stretch.
     const { sources, linkedinMinutes } = settings.jobs;
-    const wanted = Object.keys(FETCHERS).filter(
-      (source) => source !== "linkedin" && sources[source as keyof typeof FETCHERS],
-    );
-    const slow = (sources.linkedin || sources["linkedin-posts"]) && linkedinMinutes > 0;
-    let linkedinPart = 0;
-    let linkedinStep = "";
-    let boards = 0;
-    const boardsReport = () => {
-      const others = wanted.length ? boards / wanted.length : 1;
-      report(
-        55 * (slow ? 0.12 * others + 0.88 * linkedinPart : others),
-        linkedinStep || `Reading job boards, ${boards} of ${wanted.length} done`,
-      );
+    const maxAgeDays = settings.jobs.maxAgeWeeks * 7;
+    const checkpoint = Checkpoint.open(scanKey(settings), this.deps.scanDir);
+    this.checkpoint = checkpoint;
+    const jobs = await this.allJobs();
+    const scan: Scan = {
+      settings,
+      errors,
+      checkpoint,
+      report,
+      known: new Set(jobs.map((job) => job.id)),
+      cv: await this.cvForScoring(settings),
+      home: homeOf(settings.profile.contact.location),
+      roles: new Map(),
+      texts: new Set(
+        jobs
+          .filter((job) => job.foundAt >= Date.now() - maxAgeDays * DAY)
+          .map(sameText)
+          .filter((text) => text !== null),
+      ),
+      matched: (await this.scanTally(checkpoint.startedAt)).matched,
+      waiting: 0,
+      progress: new ScanProgress(report),
     };
-    boardsReport();
-    const fromLinkedin = slow
-      ? this.readLinkedin(settings, known, maxAgeDays, errors, checkpoint, (part, step) => {
-          linkedinPart = part;
-          linkedinStep = step;
-          boardsReport();
-        }).finally(() => {
-          linkedinPart = 1;
-          linkedinStep = "";
-        })
-      : Promise.resolve({ jobs: [] as Found[], posts: null });
-    const batches = await Promise.all(
-      (
-        Object.entries(FETCHERS) as [
-          keyof typeof FETCHERS,
-          NonNullable<(typeof FETCHERS)[keyof typeof FETCHERS]>,
-        ][]
-      )
-        .filter(([source]) => wanted.includes(source))
-        .map(([source, fetcher]) =>
-          kept(checkpoint, `board-${source}`, () => fetcher(settings, known, maxAgeDays))
+    const { progress } = scan;
+    if (checkpoint.resumed) progress.say("Picking up where the last scan stopped");
+    const boards = (Object.keys(FETCHERS) as (keyof typeof FETCHERS)[]).filter(
+      (source) => sources[source],
+    );
+    const onLinkedin = linkedinMinutes > 0;
+    const wantsPosts = sources["linkedin-posts"] && llm.mode !== "none";
+    // LinkedIn takes its whole time and the boards a few seconds, which the bar should show.
+    if (boards.length) progress.expect("boards", 1);
+    if (sources.linkedin && onLinkedin) progress.expect("listings", 5);
+    if (wantsPosts && onLinkedin) progress.expect("posts", 4);
+    const counts = { all: 0, linkedin: 0 };
+    const oldest = Date.now() - maxAgeDays * DAY;
+    const take = (found: Found[]) => {
+      const recent = found.filter((item) => !item.postedAt || item.postedAt >= oldest);
+      counts.all += recent.length;
+      return recent;
+    };
+
+    const readBoards = async () => {
+      let done = 0;
+      const batches = await Promise.all(
+        boards.map((source) =>
+          kept(checkpoint, `board-${source}`, () =>
+            // Listed above because it has a fetcher.
+            FETCHERS[source]!(settings, scan.known, maxAgeDays),
+          )
             .catch((error: unknown) => {
               errors.push(`${source}: ${errorText(error)}`);
               return [] as Found[];
             })
             .finally(() => {
-              boards += 1;
-              boardsReport();
+              done += 1;
+              progress.read(
+                "boards",
+                done / boards.length,
+                `Reading job boards, ${done} of ${boards.length} done`,
+              );
             }),
         ),
+      );
+      await this.matchJobs(scan, take(batches.flat()), "boards");
+    };
+    // Since when LinkedIn has to be read: all of it the first time, then what is new.
+    const covered = await kept(checkpoint, "covered", async () =>
+      windows(await store.getMeta<Covered>("linkedinCovered"), scanKey(settings), maxAgeDays),
     );
-    const { jobs: listings, posts } = await fromLinkedin;
-    batches.push(listings);
-    let postsWaiting = 0;
-    if (posts) {
-      postsWaiting = await this.matchPosts(settings, posts, errors, checkpoint, (part, step) =>
-        report(55 + part * 0.07, step),
-      );
-    } else if (sources["linkedin-posts"] && llm.mode !== "none") {
-      // Signed out, the feed is closed. A web search finds a few of the posts that name an email.
-      batches.push(
-        await kept(checkpoint, "web-posts", () =>
-          this.searchHiringPosts(settings, known, report),
-        ).catch((error: unknown) => {
-          errors.push(`LinkedIn posts: ${errorText(error)}`);
-          return [];
-        }),
-      );
+    const complete = { jobs: false, posts: false };
+    const readLinkedin = async () => {
+      if (!onLinkedin || (!sources.linkedin && !wantsPosts)) return;
+      progress.say("Opening LinkedIn");
+      const signedIn = await this.deps.browsers.checkSession().catch(() => false);
+      await Promise.all([
+        (async () => {
+          if (!sources.linkedin) return;
+          const listed = await this.readListings(scan, signedIn, covered.jobs);
+          progress.read("listings", 1);
+          complete.jobs = listed.complete;
+          counts.linkedin = listed.jobs.length;
+          await this.matchJobs(scan, take(listed.jobs), "linkedin");
+        })(),
+        (async () => {
+          if (!wantsPosts) return;
+          const posts = signedIn ? await this.readPosts(scan, covered.posts) : null;
+          progress.read("posts", 1);
+          if (posts) {
+            complete.posts = posts.complete;
+            await this.matchPosts(scan, posts.posts);
+            return;
+          }
+          // Signed out, the feed is closed. A web search finds a few that name an email.
+          const found = await kept(checkpoint, "web-posts", () =>
+            this.searchHiringPosts(settings, scan.known),
+          ).catch((error: unknown) => {
+            errors.push(`LinkedIn posts: ${errorText(error)}`);
+            return [];
+          });
+          await this.matchJobs(scan, take(found), "web-posts");
+        })(),
+      ]);
+    };
+    try {
+      await Promise.all([readBoards(), readLinkedin()]);
+    } finally {
+      progress.stop();
     }
 
-    // The same role often shows up on several boards. Keep the copy with an email, else the first.
-    const byRole = new Map<string, Found>();
-    const oldest = Date.now() - maxAgeDays * DAY;
-    const all = batches.flat().filter((found) => !found.postedAt || found.postedAt >= oldest);
-    for (const found of all) {
-      const key = `${found.company}|${found.title}`.toLowerCase().replace(/[^a-z0-9|]/g, "");
-      const current = byRole.get(key);
-      const hasEmail = (item: Found) => (item.emails ?? extractEmails(item.description)).length > 0;
-      if (!current || (!hasEmail(current) && hasEmail(found))) byRole.set(key, found);
-    }
-    const ranked = [...byRole.values()]
-      .map((found) => ({ found, rank: relevance(found, settings) }))
-      .sort((a, b) => b.rank - a.rank);
-
-    // Not a match: remembered as dismissed, so it is never fetched or read again.
-    for (const { found } of ranked.filter((item) => item.rank === 0)) {
-      if (found.source !== "linkedin") continue;
-      await store.saveJob(
-        { ...toJob(found), status: "dismissed", fit: "Filtered out by your search settings" },
-        "",
-      );
-    }
-    // Claude reads the most promising, 20 at a time; the rest wait for the next scan. The choice is
-    // kept, so a scan that goes on scores what is left of it and no more.
-    const promising = ranked.filter((item) => item.rank > 0);
-    const idOf = (found: Found) => `${found.source}:${found.externalId}`;
-    const picked = await kept(checkpoint, "picked", async () => {
-      const ids = shortlist(promising, MOST_SCORED).map(({ found }) => idOf(found));
-      return { ids, waiting: promising.length - ids.length + postsWaiting };
-    });
-    const { waiting } = picked;
-    const chosen = new Set(picked.ids);
-    const scoredBefore = await this.knownIds();
-    const worth = promising.filter(
-      ({ found }) => chosen.has(idOf(found)) && !scoredBefore.has(idOf(found)),
-    );
-    const cv = await this.cvForScoring(settings);
-    let added = (await this.scanTally(checkpoint.startedAt)).matched;
-    for (let at = 0; at < worth.length; at += 20) {
-      const group = worth.slice(at, at + 20).map(({ found }) => ({ found, job: toJob(found) }));
-      const share = (count: number) => 62 + (26 * Math.min(count, worth.length)) / worth.length;
-      const ask = scorePrompt(
-        settings,
-        group.map(({ job, found }) => ({
-          id: job.id,
-          title: job.title,
-          company: job.company,
-          location: job.location,
-          text: found.description.slice(0, 1800),
-        })),
-        cv,
-      );
-      const scored = await during(
-        report,
-        [share(at), share(at + 20)],
-        `Matching ${worth.length} jobs to your profile, ${added} good so far`,
-        25_000,
-        llm.ask({
-          ...ask,
-          schema: scoreSchema,
-          model: settings.llm.model,
-          effort: "low",
-          label: "job scoring",
-        }),
-      ).catch((error: unknown) => {
-        errors.push(`scoring: ${errorText(error)}`);
-        return { results: [] };
-      });
-      const byId = new Map(scored.results.map((result) => [result.id, result]));
-      for (const { job, found } of group) {
-        const result = byId.get(job.id);
-        if (!result) continue;
-        const applyTo = result.applyTo ? extractEmails(result.applyTo)[0] : undefined;
-        const emails = applyTo
-          ? [applyTo, ...job.emails.filter((email) => email !== applyTo)]
-          : job.emails;
-        const score = Math.max(0, Math.min(100, Math.round(result.score)));
-        await store.saveJob(
-          {
-            ...job,
-            emails,
-            score,
-            fit: clip(result.fit, 200),
-            lang: result.lang,
-            status: score < 35 ? "dismissed" : "new",
-          },
-          found.description.slice(0, 20_000),
-        );
-        if (score >= 35) added += 1;
-      }
-    }
-
-    // Emails come last, together: the CV is sent to Claude once for all of them.
+    // Emails come last, when it is known which matches are the best.
     const toDraft = await kept(checkpoint, "to-draft", () =>
       this.bestToDraft(settings, settings.jobs.autoDraft),
     );
@@ -1442,6 +1598,7 @@ export class Tasks {
       errors.push(`drafting: ${errorText(error)}`);
       return 0;
     });
+    const added = scan.matched;
     if (added || drafted) {
       await this.notify(
         settings,
@@ -1449,238 +1606,333 @@ export class Tasks {
         `Herald found ${added} new matching jobs${drafted ? ` and drafted ${drafted} ${drafted === 1 ? "application" : "applications"}` : ""}.\n\nReview them: ${this.deps.appUrl}/jobs`,
       );
     }
+    const before = await store.getMeta<Covered>("linkedinCovered");
+    const key = scanKey(settings);
+    const since = before?.key === key ? before : null;
+    await store.setMeta("linkedinCovered", {
+      key,
+      jobs: complete.jobs ? checkpoint.startedAt : (since?.jobs ?? null),
+      posts: complete.posts ? checkpoint.startedAt : (since?.posts ?? null),
+    } satisfies Covered);
     const failed = errors.length
       ? ` ${errors.length} problems: ${errors.slice(0, 2).join("; ")}`
       : "";
-    const linkedinCount = all.filter((found) => found.source === "linkedin").length;
     const { posts: postCount } = await this.scanTally(checkpoint.startedAt);
     checkpoint.clear();
     this.checkpoint = null;
-    return `Read ${all.length + (posts ? postCount : 0)} new openings (${linkedinCount} from LinkedIn Jobs, ${postCount} hiring posts), ${added} match, drafted ${drafted} ${drafted === 1 ? "application" : "applications"}.${waiting ? ` ${waiting} more wait for the next scan.` : ""}${failed}`;
+    return `Read ${counts.all + postCount} new openings (${counts.linkedin} from LinkedIn Jobs, ${postCount} hiring posts), ${added} match, drafted ${drafted} ${drafted === 1 ? "application" : "applications"}.${scan.waiting ? ` ${scan.waiting} more wait for the next scan.` : ""}${failed}`;
   }
 
   /**
-   * LinkedIn through Herald's signed-in Firefox: hiring posts from your feed and from searches,
-   * then LinkedIn Jobs. Without a session, only the jobs, slower, as a visitor.
-   * `posts` is null when they could not be read.
+   * Turns down what cannot be a match, and has Claude score the rest, several groups at a time.
+   * Runs once for each part of a scan, with the roles the other parts brought in mind.
    */
-  private async readLinkedin(
-    settings: Settings,
-    known: Set<string>,
-    maxAgeDays: number,
-    errors: string[],
-    checkpoint: Checkpoint,
-    report: (part: number, step: string) => void,
-  ): Promise<{ jobs: Found[]; posts: FeedPost[] | null }> {
-    const { browsers, llm } = this.deps;
-    const { sources, linkedinMinutes: minutes, postSearches } = settings.jobs;
-    const wantsPosts = sources["linkedin-posts"] && llm.mode !== "none";
-    report(0, "Opening LinkedIn");
-    const signedIn = await browsers.checkSession().catch(() => false);
+  private async matchJobs(scan: Scan, all: Found[], part: "boards" | "linkedin" | "web-posts") {
+    const { store, llm } = this.deps;
+    const { settings, checkpoint, errors, progress } = scan;
+    // The same role often shows up on several boards. Keep the copy with an email, else the first.
+    const byRole = new Map<string, Found>();
+    const hasEmail = (item: Found) => (item.emails ?? extractEmails(item.description)).length > 0;
+    for (const found of all) {
+      const key = `${found.company}|${found.title}`.toLowerCase().replace(/[^\p{L}\p{N}|]/gu, "");
+      const current = byRole.get(key);
+      if (!current || (!hasEmail(current) && hasEmail(found))) byRole.set(key, found);
+    }
+    const promising: { found: Found; rank: number }[] = [];
+    for (const [key, found] of byRole) {
+      const same = sameText({ company: found.company, excerpt: found.description });
+      const why =
+        relevance(found, settings) === 0
+          ? "Filtered out by your search settings"
+          : (whyNot(found, settings, scan.home, scan.cv) ??
+            (scan.roles.has(key) && !(hasEmail(found) && !scan.roles.get(key))
+              ? "The same role is on another board"
+              : same !== null && scan.texts.has(same) && !hasEmail(found)
+                ? "The same posting is already here"
+                : null));
+      if (why === null) {
+        scan.roles.set(key, hasEmail(found));
+        if (same !== null) scan.texts.add(same);
+        promising.push({ found, rank: relevance(found, settings) + headStart(found, settings) });
+      } else if (found.source === "linkedin" && !scan.known.has(idOf(found))) {
+        // Remembered as dismissed, so it is never fetched again. Boards send theirs in one go.
+        await store.saveJob({ ...toJob(found), status: "dismissed", fit: clip(why, 200) }, "");
+      }
+    }
+    promising.sort((a, b) => b.rank - a.rank);
+    // The choice is kept, so a scan that goes on scores what is left of it and no more.
+    const picked = await kept(checkpoint, `picked-${part}`, async () => {
+      const most = part === "linkedin" ? MOST_SCORED.linkedin : MOST_SCORED.boards;
+      const ids = promising.slice(0, most).map(({ found }) => idOf(found));
+      return { ids, waiting: promising.length - ids.length };
+    });
+    scan.waiting += picked.waiting;
+    const chosen = new Set(picked.ids);
+    const worth = promising.filter(
+      ({ found }) => chosen.has(idOf(found)) && !scan.known.has(idOf(found)),
+    );
+    const groups = Array.from({ length: Math.ceil(worth.length / PER_ASK) }, (_, index) =>
+      worth
+        .slice(index * PER_ASK, (index + 1) * PER_ASK)
+        .map(({ found }) => ({ found, job: toJob(found) })),
+    );
+    await Promise.all(
+      groups.map((group) =>
+        progress.ask(group.length, async () => {
+          const { results } = await llm
+            .ask({
+              ...scorePrompt(
+                settings,
+                group.map(({ job, found }) => ({
+                  id: job.id,
+                  title: job.title,
+                  company: job.company,
+                  location: job.location,
+                  text: gist(found.description),
+                })),
+                scan.cv,
+              ),
+              schema: scoreSchema,
+              model: settings.llm.model,
+              effort: "low",
+              label: "job scoring",
+            })
+            .catch((error: unknown) => {
+              errors.push(`scoring: ${errorText(error)}`);
+              return { results: [] };
+            });
+          for (const result of results) {
+            const picked = group[result.number - 1];
+            if (!picked) continue;
+            const { job, found } = picked;
+            const applyTo = result.applyTo ? extractEmails(result.applyTo)[0] : undefined;
+            const emails = applyTo
+              ? [applyTo, ...job.emails.filter((email) => email !== applyTo)]
+              : job.emails;
+            const score = Math.max(0, Math.min(100, Math.round(result.score)));
+            await store.saveJob(
+              {
+                ...job,
+                emails,
+                score,
+                fit: clip(result.fit, 200),
+                lang: result.lang,
+                tags: readTags(job, result),
+                status: score < 35 ? "dismissed" : "new",
+              },
+              found.description.slice(0, 20_000),
+            );
+            if (score >= 35) scan.matched += 1;
+          }
+          progress.good = scan.matched;
+        }),
+      ),
+    );
+  }
+
+  /** Several tabs of Herald's signed-in Firefox read your feed and your post searches at once. */
+  private async readPosts(
+    { settings, errors, checkpoint, progress }: Scan,
+    days: number,
+  ): Promise<{ posts: FeedPost[]; complete: boolean } | null> {
+    const { browsers } = this.deps;
+    const { linkedinMinutes: minutes, postSearches, startups, small } = settings.jobs;
+    const done = checkpoint.get<{ posts: FeedPost[]; complete: boolean }>("posts-done");
+    if (done) return done;
     // Pages of posts read before a restart, and the time they took.
     const before = checkpoint.get<{ urls: string[]; posts: FeedPost[]; spent: number }>("posts");
-    let posts: FeedPost[] | null = checkpoint.get<FeedPost[]>("posts-done") ?? null;
-    if (!posts && signedIn && wantsPosts) {
-      // Posts get up to 40% of the time, or all of it when the listings are off.
-      const share = sources.linkedin ? 0.4 : 1;
-      posts = await browsers
-        .read(async (reader) => {
-          const started = Date.now() - (before?.spent ?? 0);
-          const until = started + minutes * 60_000 * share;
-          const read = new Set(before?.urls);
-          const pages = [
-            { url: FEED_URL, name: "your feed", most: 80 },
-            ...postSearches
-              .map((search) => search.trim())
-              .filter(Boolean)
-              .map((search) => ({ url: postSearchUrl(search), name: `“${search}”`, most: 45 })),
-          ];
-          const found = new Map(before?.posts.map((post) => [post.id, post]));
-          for (const [index, page] of pages.entries()) {
-            if (Date.now() > until) break;
-            if (read.has(page.url)) continue;
-            const step = (count: number) =>
-              report(
-                ((index + Math.min(1, count / page.most)) / pages.length) * share,
-                `Reading posts in ${page.name}, ${found.size + count} so far`,
-              );
-            step(0);
-            const batch = await reader
-              .posts(page.url, { most: page.most, until, onCount: step })
-              .catch((error: unknown) => {
-                if (error instanceof BrowserError) throw error;
-                errors.push(`posts in ${page.name}: ${errorText(error)}`);
-                return null;
-              });
-            if (!batch) continue;
-            for (const post of batch) found.set(post.id, post);
-            read.add(page.url);
-            checkpoint.set("posts", {
-              urls: [...read],
-              posts: [...found.values()],
-              spent: Date.now() - started,
+    const started = Date.now() - (before?.spent ?? 0);
+    const until = started + minutes * 60_000;
+    const searches = [
+      ...postSearches.map((search) => search.trim()).filter(Boolean),
+      ...(startups ? STARTUP_POSTS : []),
+      ...(small ? SMALL_POSTS : []),
+    ];
+    const pages = [
+      { url: FEED_URL, name: "your feed", most: 40 },
+      ...[...new Set(searches)].map((search) => ({
+        url: postSearchUrl(search, days),
+        name: `“${search}”`,
+        most: 30,
+      })),
+    ];
+    const read = new Set(before?.urls);
+    const found = new Map(before?.posts.map((post) => [post.id, post]));
+    const queue = pages.filter((page) => !read.has(page.url));
+    const say = (name: string) =>
+      progress.read(
+        "posts",
+        Math.max(read.size / pages.length, Math.min(1, (Date.now() - started) / (until - started))),
+        `Reading posts in ${name}, ${found.size} so far`,
+      );
+    const tabs = Array.from({ length: Math.min(POST_TABS, queue.length) }, () =>
+      browsers.read(async (reader) => {
+        for (let page = queue.shift(); page && Date.now() < until; page = queue.shift()) {
+          const { url, name, most } = page;
+          say(name);
+          const batch = await reader
+            .posts(url, { most, until, onCount: () => say(name) })
+            .catch((error: unknown) => {
+              if (error instanceof BrowserError) throw error;
+              errors.push(`posts in ${name}: ${errorText(error)}`);
+              return null;
             });
-          }
-          const all = [...found.values()];
-          checkpoint.set("posts-done", all);
-          return all;
-        })
-        .catch((error: unknown) => {
-          errors.push(`LinkedIn posts: ${errorText(error)}`);
-          return null;
-        });
-    }
-    if (!sources.linkedin) return { jobs: [], posts };
-    const listed = checkpoint.get<Found[]>("board-linkedin");
-    if (listed) return { jobs: listed, posts };
-    const from = posts ? 0.4 : 0;
-    const step = (part: number, what: string) => report(from + part * (1 - from), what);
-    const time = minutes * (1 - from);
+          if (!batch) continue;
+          for (const post of batch) found.set(post.id, post);
+          read.add(url);
+          checkpoint.set("posts", {
+            urls: [...read],
+            posts: [...found.values()],
+            spent: Date.now() - started,
+          });
+        }
+      }),
+    );
+    const failure = (await Promise.allSettled(tabs)).find((tab) => tab.status === "rejected");
+    if (failure) errors.push(`LinkedIn posts: ${errorText(failure.reason)}`);
+    // One tab that broke does not take away what the others read.
+    if (failure && !found.size) return null;
+    const result = { posts: [...found.values()], complete: read.size === pages.length };
+    checkpoint.set("posts-done", result);
+    return result;
+  }
+
+  /** LinkedIn Jobs, through the signed-in Firefox. Without a session, slower, as a visitor. */
+  private async readListings(
+    { settings, known, errors, checkpoint, progress, cv }: Scan,
+    signedIn: boolean,
+    days: number,
+  ): Promise<LinkedinResult> {
+    const listed = checkpoint.get<LinkedinResult>("board-linkedin");
+    if (listed) return listed;
     let saved = Date.now();
+    const step = (part: number, what: string) => progress.read("listings", part, what);
     const options = {
-      minutes: time,
+      cv,
       from: checkpoint.get<ListingProgress>("linkedin"),
       // Every few seconds is enough; a restart costs the pages in between.
-      save: (progress: () => ListingProgress) => {
-        if (Date.now() - saved < 8_000) return;
+      save: (made: () => ListingProgress) => {
+        if (Date.now() - saved < 5_000) return;
         saved = Date.now();
-        checkpoint.set("linkedin", progress());
+        checkpoint.set("linkedin", made());
       },
     };
-    const asVisitor = () => linkedinJobs(settings, known, maxAgeDays, step, options);
-    const jobs = await (
-      signedIn
-        ? browsers
+    const asVisitor = () => linkedinJobs(settings, known, days, step, options);
+    try {
+      const result = await (signedIn
+        ? this.deps.browsers
             .read((reader) =>
-              linkedinJobs(settings, known, maxAgeDays, step, { ...options, read: reader.get }),
+              linkedinJobs(settings, known, days, step, { ...options, read: reader.get }),
             )
             .catch((error: unknown) => {
               if (!(error instanceof BrowserError)) throw error;
               return asVisitor();
             })
-        : asVisitor()
-    )
-      .then((found) => {
-        checkpoint.set("board-linkedin", found);
-        return found;
-      })
-      .catch((error: unknown) => {
-        errors.push(`linkedin: ${errorText(error)}`);
-        return [] as Found[];
-      });
-    return { jobs, posts };
+        : asVisitor());
+      checkpoint.set("board-linkedin", result);
+      return result;
+    } catch (error) {
+      errors.push(`linkedin: ${errorText(error)}`);
+      return { jobs: [], complete: false };
+    }
   }
 
-  /**
-   * Claude reads the posts that may be openings, 15 at a time, and scores the ones that are.
-   * Returns how many wait for the next scan.
-   */
-  private async matchPosts(
-    settings: Settings,
-    posts: FeedPost[],
-    errors: string[],
-    checkpoint: Checkpoint,
-    report: Report,
-  ): Promise<number> {
+  /** Claude reads the posts that may be openings, and scores the ones that are. */
+  private async matchPosts(scan: Scan, posts: FeedPost[]) {
     const { store, llm } = this.deps;
+    const { settings, errors, checkpoint, progress } = scan;
     const oldest = Date.now() - settings.jobs.maxAgeWeeks * 7 * DAY;
     const jobId = (post: FeedPost) => `linkedin-posts:${post.id}`;
-    const known = await store.knownJobIds(posts.map(jobId));
     // Posts Claude already found not to be openings, so they are not paid for twice.
     const read = new Set(await store.getMeta<string[]>("postsRead"));
     const open = posts
-      .filter((post) => !known.has(jobId(post)) && !read.has(post.id))
+      .filter((post) => !scan.known.has(jobId(post)) && !read.has(post.id))
       .filter((post) => (post.postedAt ?? Date.now()) >= oldest && looksHiring(post.text))
+      .filter((post) => reachOfPost(post, scan) !== "no")
       .sort((a, b) => postRank(b, settings) - postRank(a, settings));
     const picked = await kept(checkpoint, "picked-posts", async () => ({
       ids: open.slice(0, MOST_POSTS).map((post) => post.id),
       waiting: Math.max(0, open.length - MOST_POSTS),
     }));
+    scan.waiting += picked.waiting;
     const ids = new Set(picked.ids);
     const chosen = open.filter((post) => ids.has(post.id));
-    const cv = await this.cvForScoring(settings);
-    let { matched } = await this.scanTally(checkpoint.startedAt);
-    for (let at = 0; at < chosen.length; at += 15) {
-      const group = chosen.slice(at, at + 15);
-      const { results } = await during(
-        report,
-        [(at / chosen.length) * 100, (Math.min(chosen.length, at + 15) / chosen.length) * 100],
-        `Matching ${chosen.length} hiring posts to your profile, ${matched} good so far`,
-        25_000,
-        llm.ask({
-          ...hiringReadPrompt(settings, group, cv),
-          schema: hiringReadSchema,
-          model: settings.llm.model,
-          effort: "low",
-          label: "hiring posts",
+    const groups = Array.from({ length: Math.ceil(chosen.length / PER_ASK) }, (_, index) =>
+      chosen.slice(index * PER_ASK, (index + 1) * PER_ASK),
+    );
+    await Promise.all(
+      groups.map((group) =>
+        progress.ask(group.length, async () => {
+          const { results } = await llm
+            .ask({
+              ...hiringReadPrompt(settings, group, scan.cv),
+              schema: hiringReadSchema,
+              model: settings.llm.model,
+              effort: "low",
+              label: "hiring posts",
+            })
+            .catch((error: unknown) => {
+              errors.push(`hiring posts: ${errorText(error)}`);
+              return { results: [] };
+            });
+          for (const result of results) {
+            const post = group[result.number - 1];
+            if (!post) continue;
+            if (!result.hiring) {
+              read.add(post.id);
+              continue;
+            }
+            // An address counts only when the post itself has it.
+            const inPost = extractEmails(post.text);
+            const applyTo = extractEmails(result.applyTo ?? "").find((email) =>
+              inPost.includes(email),
+            );
+            const score = Math.max(0, Math.min(100, Math.round(result.score)));
+            const job = toJob({
+              source: "linkedin-posts",
+              externalId: post.id,
+              title: clip(result.title, 140),
+              company: clip(result.company || post.poster.name, 100),
+              location: clip(result.location, 120),
+              remote: result.remote,
+              url: post.url,
+              description: post.text,
+              postedAt: post.postedAt,
+              salary: result.salary,
+              emails: applyTo ? [applyTo, ...inPost.filter((email) => email !== applyTo)] : inPost,
+              poster: post.poster,
+              how: result.how.trim() || null,
+            });
+            await store.saveJob(
+              {
+                ...job,
+                score,
+                fit: clip(result.fit, 200),
+                lang: result.lang,
+                tags: readTags(job, result),
+                status: score < 35 ? "dismissed" : "new",
+              },
+              post.text,
+            );
+            if (score >= 35) scan.matched += 1;
+          }
+          progress.good = scan.matched;
+          await store.setMeta("postsRead", [...read].slice(-3000));
         }),
-      ).catch((error: unknown) => {
-        errors.push(`hiring posts: ${errorText(error)}`);
-        return { results: [] };
-      });
-      for (const result of results) {
-        const post = group[result.number - 1];
-        if (!post) continue;
-        if (!result.hiring) {
-          read.add(post.id);
-          continue;
-        }
-        // An address counts only when the post itself has it.
-        const inPost = extractEmails(post.text);
-        const applyTo = extractEmails(result.applyTo ?? "").find((email) => inPost.includes(email));
-        const score = Math.max(0, Math.min(100, Math.round(result.score)));
-        const job = toJob({
-          source: "linkedin-posts",
-          externalId: post.id,
-          title: clip(result.title, 140),
-          company: clip(result.company || post.poster.name, 100),
-          location: clip(result.location, 120),
-          remote: result.remote,
-          url: post.url,
-          description: post.text,
-          postedAt: post.postedAt,
-          salary: result.salary,
-          emails: applyTo ? [applyTo, ...inPost.filter((email) => email !== applyTo)] : inPost,
-          poster: post.poster,
-          how: result.how.trim() || null,
-        });
-        await store.saveJob(
-          {
-            ...job,
-            score,
-            fit: clip(result.fit, 200),
-            lang: result.lang,
-            status: score < 35 ? "dismissed" : "new",
-          },
-          post.text,
-        );
-        if (score >= 35) matched += 1;
-      }
-      await store.setMeta("postsRead", [...read].slice(-3000));
-    }
-    return picked.waiting;
+      ),
+    );
   }
 
   /** The way without a session: Claude searches the web for posts that name an email. */
-  private async searchHiringPosts(
-    settings: Settings,
-    known: Set<string>,
-    report: Report,
-  ): Promise<Found[]> {
-    const result = await during(
-      report,
-      [55, 62],
-      "Looking for hiring posts with an email",
-      90_000,
-      this.deps.llm.ask({
-        ...hiringPostsPrompt(settings),
-        schema: hiringPostsSchema,
-        web: true,
-        model: settings.llm.model,
-        effort: "low",
-        label: "hiring posts",
-      }),
-    );
+  private async searchHiringPosts(settings: Settings, known: Set<string>): Promise<Found[]> {
+    const result = await this.deps.llm.ask({
+      ...hiringPostsPrompt(settings),
+      schema: hiringPostsSchema,
+      web: true,
+      model: settings.llm.model,
+      effort: "low",
+      label: "hiring posts",
+    });
     return result.posts
       .filter((post) => /linkedin\.com\//.test(post.url) && extractEmails(post.email).length)
       .map((post) => ({
@@ -1710,10 +1962,6 @@ export class Tasks {
       "dismissed",
       "failed",
     );
-  }
-
-  private async knownIds(): Promise<Set<string>> {
-    return new Set((await this.allJobs()).map((job) => job.id));
   }
 
   /** What a scan has found since it first started, restarts included. */
@@ -1774,7 +2022,7 @@ export class Tasks {
     if (!drafted) throw new TaskError("Claude did not write this one. Try again");
   }
 
-  /** Five postings to a request. The CV and your details are read once for each five. */
+  /** Up to five postings to a request, which share one reading of the CV. */
   private async writeApplications(
     ids: string[],
     settings: Settings,
@@ -1792,17 +2040,19 @@ export class Tasks {
       .map((job) => clip((job.email?.body ?? job.message?.body ?? "").replace(/\s+/g, " "), 140));
     let drafted = 0;
     let failure: unknown = null;
-    for (let at = 0; at < ids.length; at += 5) {
-      const group = (await Promise.all(ids.slice(at, at + 5).map((id) => store.job(id)))).filter(
+    if (!ids.length) return 0;
+    // Three requests at once, so a scan's few drafts take as long as one or two of them.
+    const size = Math.min(5, Math.max(1, Math.ceil(ids.length / 3)));
+    const groups = Array.from({ length: Math.ceil(ids.length / size) }, (_, index) =>
+      ids.slice(index * size, (index + 1) * size),
+    );
+    const write = async (some: string[]) => {
+      const group = (await Promise.all(some.map((id) => store.job(id)))).filter(
         (item) => item !== null,
       );
-      if (!group.length) continue;
-      const result = await during(
-        report,
-        [(at / ids.length) * 100, (Math.min(ids.length, at + 5) / ids.length) * 100],
-        `Writing ${ids.length} ${ids.length === 1 ? "application" : "applications"}, ${drafted} done`,
-        15_000 + group.length * 12_000,
-        llm.ask({
+      if (!group.length) return;
+      const result = await llm
+        .ask({
           ...applicationsPrompt(
             settings,
             cvs,
@@ -1818,12 +2068,12 @@ export class Tasks {
           model: settings.llm.model,
           effort: settings.llm.effort,
           label: `${group.length} ${group.length === 1 ? "application" : "applications"}`,
-        }),
-      ).catch((error: unknown) => {
-        failure = error;
-        console.error("[herald] application drafts failed", errorText(error));
-        return { emails: [] };
-      });
+        })
+        .catch((error: unknown) => {
+          failure = error;
+          console.error("[herald] application drafts failed", errorText(error));
+          return { emails: [] };
+        });
       for (const draft of result.emails) {
         const picked = group[draft.number - 1];
         if (!picked) continue;
@@ -1865,7 +2115,14 @@ export class Tasks {
         await store.saveJob({ ...next, flags: this.jobFlags(next, settings) });
         drafted += 1;
       }
-    }
+    };
+    await during(
+      report,
+      [0, 100],
+      `Writing ${ids.length} ${ids.length === 1 ? "application" : "applications"}`,
+      Math.ceil(groups.length / 3) * (15_000 + size * 12_000),
+      pool(groups, 3, write),
+    );
     if (!drafted && failure) throw failure;
     return drafted;
   }
@@ -1935,9 +2192,104 @@ export class Tasks {
       ...found.job,
       status: status === "new" && written ? "drafted" : status,
       hiddenAt: status === "dismissed" ? Date.now() : null,
+      // Not for you any more, so nothing about it should come back later.
+      ...(status === "dismissed" ? { reminder: null } : {}),
       ...(status === "applied" ? { sentAt: Date.now() } : {}),
     });
   }
+
+  // ———————————————————————————————————————— after applying
+
+  async setReminder(id: string, reminder: Pick<Reminder, "note" | "at" | "accept"> | null) {
+    const found = await this.deps.store.job(id);
+    if (!found) throw new TaskError("That job no longer exists");
+    if (reminder && reminder.at === null && !reminder.accept)
+      throw new TaskError("Pick a time, or someone to wait for");
+    const { accept } = reminder ?? {};
+    if (accept && !accept.name && !profileKey(accept.url))
+      throw new TaskError("Paste the address of their LinkedIn profile, or write their full name");
+    await this.deps.store.saveJob({
+      ...found.job,
+      reminder: reminder && { ...reminder, setAt: Date.now(), due: null },
+    });
+    await this.plan();
+  }
+
+  async setStage(id: string, stage: ReplyKind | null) {
+    const found = await this.deps.store.job(id);
+    if (!found) throw new TaskError("That job no longer exists");
+    return this.deps.store.saveJob({ ...found.job, stage });
+  }
+
+  /** You opened the job, so its emails are no longer news. */
+  async markSeen(id: string) {
+    const found = await this.deps.store.job(id);
+    if (!found?.job.replies?.some((reply) => !reply.seen)) return;
+    const replies = found.job.replies.map((reply) => ({ ...reply, seen: true }));
+    await this.deps.store.saveJob({ ...found.job, replies });
+  }
+
+  // ———————————————————————————————————————— tags
+
+  /** Jobs from before there were tags get theirs from their own words, once, at the start. */
+  private async tagByRules() {
+    const untagged = await this.deps.store.jobsToTag("missing");
+    await this.deps.store.saveJobs(
+      untagged.map(({ job, description }) => ({
+        ...job,
+        tags: signsIn({ ...job, description: description || job.excerpt }),
+        form: formIn(`${job.how ?? ""}\n${description}`),
+      })),
+    );
+    if (untagged.length) console.log(`[herald] tagged ${untagged.length} jobs found earlier`);
+  }
+
+  /** Claude reads the jobs still in your list that only have tags from their words. */
+  async tagWithClaude(report: Report): Promise<string> {
+    const { store, llm } = this.deps;
+    await this.tagByRules();
+    const settings = await store.settings();
+    const left = await store.jobsToTag("rules");
+    if (!left.length) return "Every job in the list has its tags";
+    const groups = Array.from({ length: Math.ceil(left.length / PER_ASK) }, (_, index) =>
+      left.slice(index * PER_ASK, (index + 1) * PER_ASK),
+    );
+    let done = 0;
+    let failure: unknown = null;
+    await pool(groups, ASKS, async (group) => {
+      report((100 * done) / left.length, `Reading ${left.length} jobs, ${done} done`);
+      const result = await llm
+        .ask({
+          ...tagsPrompt(
+            group.map(({ job, description }) => ({
+              title: job.title,
+              company: job.company,
+              text: gist(description || job.excerpt),
+            })),
+          ),
+          schema: tagsSchema,
+          model: settings.llm.model,
+          effort: "low",
+          label: "job tags",
+        })
+        .catch((error: unknown) => {
+          failure = error;
+          return { results: [] };
+        });
+      for (const read of result.results) {
+        const id = group[read.number - 1]?.job.id;
+        // Read again: it may have changed while Claude was at it.
+        const job = id && (await store.job(id))?.job;
+        if (!job) continue;
+        await store.saveJob({ ...job, tags: readTags(job, read) });
+        done += 1;
+      }
+    });
+    if (!done && failure) throw failure;
+    return `Tagged ${done} of ${left.length} jobs`;
+  }
+
+  // ———————————————————————————————————————— sending applications
 
   async approveApplication(id: string) {
     const found = await this.deps.store.job(id);
@@ -2397,8 +2749,13 @@ export class Tasks {
           bytes: await file.bytes(),
         });
       }
-      await google.send({ to: email.to, subject: email.subject, text: email.body, attachments });
-      await store.saveJob({ ...job, status: "sent", sentAt: Date.now(), error: null });
+      const { threadId } = await google.send({
+        to: email.to,
+        subject: email.subject,
+        text: email.body,
+        attachments,
+      });
+      await store.saveJob({ ...job, status: "sent", sentAt: Date.now(), error: null, threadId });
       await this.log({
         id: crypto.randomUUID(),
         task: "publish",

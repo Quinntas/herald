@@ -158,6 +158,8 @@ export type JobSource =
   | "workingnomads"
   | "getonbrd"
   | "arbeitnow"
+  /** Y Combinator's job lists and directory: startups, with team size and equity. */
+  | "yc"
   /** Invitations to you on app.onstrider.com, each with a form to fill in before a deadline. */
   | "strider";
 
@@ -254,6 +256,71 @@ export interface SavedAnswer {
   value: string | number;
 }
 
+/** What a posting gives away about the company and the offer. */
+export interface JobTags {
+  /** One of the first engineers, or someone to build the thing with the founders. */
+  founding: boolean;
+  equity: boolean;
+  /** The share as written: "0.5% - 2%". */
+  equityText: string | null;
+  startup: boolean;
+  /** How many people work there, when it is said. */
+  people: number | null;
+  /** Its Y Combinator batch, such as "S24". */
+  batch: string | null;
+  /** "rules": from the words alone. "claude": Claude read it. "site": the job board says so. */
+  by: "rules" | "claude" | "site";
+}
+
+/** Something to come back to on a job. Herald emails you and puts it at the top of the Inbox. */
+export interface Reminder {
+  /** What to do then, in your words. */
+  note: string;
+  /** When to say it. Null: only when they accept. */
+  at: number | null;
+  /** Say it as soon as this person accepts your connection request on LinkedIn. */
+  accept: { name: string; url: string } | null;
+  setAt: number;
+  /** Set once it is due, and why. */
+  due: { at: number; why: "time" | "accepted" } | null;
+}
+
+/** What an email about an application means for it. */
+export type ReplyKind =
+  | "received"
+  | "reply"
+  | "interview"
+  | "test"
+  | "offer"
+  | "rejected"
+  | "closed";
+
+export const REPLY_LABEL: Record<ReplyKind, string> = {
+  received: "Received",
+  reply: "Replied",
+  interview: "Interview",
+  test: "Test to do",
+  offer: "Offer",
+  rejected: "Rejected",
+  closed: "Closed",
+};
+export const REPLY_KINDS = Object.keys(REPLY_LABEL) as ReplyKind[];
+
+/** An email about a job you applied to, found in your Gmail. */
+export interface JobReply {
+  /** Gmail's ids, to open it there. */
+  id: string;
+  threadId: string;
+  from: string;
+  subject: string;
+  at: number;
+  kind: ReplyKind;
+  /** One line: what they say or ask for. */
+  summary: string;
+  /** You opened the job since it arrived. */
+  seen: boolean;
+}
+
 /** Longest note LinkedIn takes with a connection request on a free account. */
 export const NOTE_MAX = 200;
 
@@ -284,6 +351,17 @@ export interface Job {
   hiddenAt?: number | null;
   /** Only on Strider invitations. */
   strider?: StriderForm;
+  /** Missing on jobs found before Herald tagged them, until the next start. */
+  tags?: JobTags;
+  /** A known application form the posting links to. */
+  form?: { name: string; url: string } | null;
+  reminder?: Reminder | null;
+  /** Emails about it, oldest first. */
+  replies?: JobReply[];
+  /** Where it stands since you applied. From the emails, or set by you. */
+  stage?: ReplyKind | null;
+  /** The Gmail conversation your application started. */
+  threadId?: string | null;
   flags: PrivacyFlag[];
   sentAt: number | null;
   error: string | null;
@@ -315,6 +393,12 @@ export type TaskName =
   | "applications"
   /** New invitations on Strider, and what became of the ones already here. */
   | "strider"
+  /** Reads the emails about jobs you applied to. */
+  | "mail"
+  /** Looks for people who accepted your connection request, when a reminder waits for one. */
+  | "connections"
+  /** Tags the jobs already in the list. Runs when asked. */
+  | "tags"
   | "activity";
 
 /** How far a running task is. `total` is 1 to 100; `step` says what is happening in words. */
@@ -425,6 +509,12 @@ export interface Settings {
     minScore: number;
     autoDraft: number;
     exclude: string[];
+    /** Also search for startups looking for their first engineers. */
+    startups: boolean;
+    /** Also search for small companies. */
+    small: boolean;
+    /** Update applied jobs from your Gmail. */
+    readMail: boolean;
     sources: Record<JobSource, boolean>;
   };
   strider: {
@@ -453,6 +543,8 @@ export interface Connections {
     connected: boolean;
     email: string | null;
     folderUrl: string | null;
+    /** You allowed Herald to read your mail. */
+    canRead: boolean;
   };
   browser: {
     signedIn: boolean;
@@ -558,5 +650,6 @@ export const SOURCE_LABEL: Record<JobSource, string> = {
   workingnomads: "Working Nomads",
   getonbrd: "Get on Board",
   arbeitnow: "Arbeitnow",
+  yc: "YC startups",
   strider: "Strider",
 };

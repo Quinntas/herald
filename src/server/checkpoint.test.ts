@@ -67,12 +67,17 @@ describe("a scan cut short", () => {
       },
       from: {
         cards: [card],
-        open: [{ keywords: "senior", location: "Brazil", page: 3, done: true, empty: 0 }],
+        open: [
+          { keywords: "senior", location: "Brazil", away: false, page: 3, done: true, empty: 0 },
+        ],
         full: { "1": "The whole posting" },
         spent: 1000,
       },
     });
     expect(asked).toBe(0);
-    expect(found).toMatchObject([{ externalId: "1", description: "The whole posting" }]);
+    expect(found).toMatchObject({
+      jobs: [{ externalId: "1", description: "The whole posting" }],
+      complete: true,
+    });
   });
 });

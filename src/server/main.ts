@@ -75,10 +75,11 @@ const inFirefox = () => {
 };
 
 store.connections = async () => {
-  const [li, g, folderUrl, settings, sync] = await Promise.all([
+  const [li, g, folderUrl, canRead, settings, sync] = await Promise.all([
     linkedin.session(),
     google.session(),
     google.folderUrl(),
+    google.canRead(),
     store.settings(),
     store.getMeta<{ lastAt: number; detail: string }>("sync"),
   ]);
@@ -96,6 +97,7 @@ store.connections = async () => {
       connected: Boolean(g),
       email: g?.email ?? null,
       folderUrl,
+      canRead,
     },
     browser: {
       signedIn: browsers.signedIn === true,

@@ -163,12 +163,20 @@ export const topicSearchUrl = (topic: string, kind: "post" | "article", maxAgeDa
     ...(kind === "article" ? { contentType: '"articles"' } : {}),
   })}`;
 
-/** Newest posts for a search, from the last week: older ones were seen by earlier scans. */
-export const postSearchUrl = (search: string) =>
+/** Newest posts for a search, from the last day or week: older ones were seen by earlier scans. */
+export const postSearchUrl = (search: string, days = 7) =>
   `https://www.linkedin.com/search/results/content/?${new URLSearchParams({
     keywords: search,
-    datePosted: '"past-week"',
+    datePosted: days <= 1 ? '"past-24h"' : '"past-week"',
     sortBy: '"date_posted"',
   })}`;
+
+/** What the startup step looks for among posts, on top of your own searches. */
+export const STARTUP_POSTS = [
+  "hiring founding engineer remote",
+  "startup hiring first engineer LATAM",
+];
+/** And the small company step. */
+export const SMALL_POSTS = ["small team hiring senior engineer remote"];
 
 export const FEED_URL = "https://www.linkedin.com/feed/";

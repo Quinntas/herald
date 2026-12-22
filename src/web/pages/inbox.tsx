@@ -19,6 +19,7 @@ import { dateTime, Dot, when } from "../ui/bits.tsx";
 import { JobStatusPill, mediaUrl, STAGE_TONE, StatusPill } from "../ui/feed.tsx";
 import { cx, Page, Panel, Pill, Stat } from "../ui/kit.tsx";
 import { Bar, TASK_LABEL, TaskProgress } from "../ui/progress.tsx";
+import { PeoplePanel } from "./inbox-people.tsx";
 import { SsiPanel } from "./inbox-ssi.tsx";
 
 const DAY = 86_400_000;
@@ -166,6 +167,7 @@ const TASKS: { name: TaskName; to: string }[] = [
   { name: "strider", to: "/jobs" },
   { name: "mail", to: "/jobs?view=applied" },
   { name: "connections", to: "/jobs" },
+  { name: "people", to: "/" },
   { name: "ssi", to: "/" },
 ];
 
@@ -274,6 +276,8 @@ export function Inbox() {
     jobsWaiting.filter((job) => !hasNews(job)).length +
     news.length;
 
+  const toMeet = snapshot.people.items.some((item) => item.status === "open");
+
   const scheduled = [
     ...posts
       .filter((post) => post.status === "scheduled" && post.scheduledFor)
@@ -327,7 +331,9 @@ export function Inbox() {
       lead={
         total
           ? `${total} ${total === 1 ? "thing waits" : "things wait"} for you. Everything else runs on its own.`
-          : "Nothing waits for you. Herald keeps going on its own."
+          : toMeet
+            ? "Nothing to approve. Your People list for today is below."
+            : "Nothing waits for you. Herald keeps going on its own."
       }
     >
       <Setup snapshot={snapshot} />
@@ -432,6 +438,8 @@ export function Inbox() {
               </div>
             )}
           </Panel>
+
+          <PeoplePanel snapshot={snapshot} now={now} />
 
           <Panel>
             <div className="grid grid-cols-4 gap-4 max-sm:grid-cols-2">

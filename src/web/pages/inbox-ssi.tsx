@@ -80,8 +80,15 @@ function PillarRow({ pillar, anchored }: { pillar: Pillar; anchored: boolean }) 
 /** The score LinkedIn hides from free accounts, worked out from what it says it is made of. */
 export function SsiPanel({ snapshot, now }: { snapshot: Snapshot; now: number }) {
   const [editing, setEditing] = useState(false);
-  const { ssi, posts, engagements, settings, tasks, connections } = snapshot;
-  const estimate = estimateSsi({ state: ssi, profile: settings.profile, posts, engagements, now });
+  const { ssi, posts, engagements, settings, tasks, connections, people } = snapshot;
+  const estimate = estimateSsi({
+    state: ssi,
+    profile: settings.profile,
+    posts,
+    engagements,
+    ticks: people.ticks,
+    now,
+  });
   return (
     <Panel title="SSI score" aside="Herald's estimate">
       <div className="flex items-baseline gap-3">
@@ -314,7 +321,10 @@ function Improve({ ssi, onClose }: { ssi: SsiState; onClose: () => void }) {
       </div>
 
       <h3 className="mt-6 font-medium">What Herald cannot read</h3>
-      <p className="mt-0.5 mb-3 text-13 text-soft">In the last three months, roughly.</p>
+      <p className="mt-0.5 mb-3 text-13 text-soft">
+        In the last three months, roughly, with what you did from the People list. Herald keeps your
+        answer until what you ticked there is more, and never adds the two.
+      </p>
       <div className="grid gap-3 sm:grid-cols-2">
         {QUESTIONS.map(({ key, label, options }) => (
           <Field key={key} label={label}>

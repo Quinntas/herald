@@ -135,6 +135,9 @@ export const looksHiring = (post: string) => {
   return HIRING.test(text) && !SEEKING.test(text) && (ROLE.test(text) || FIELD.test(text));
 };
 
+/** Anything about jobs, offered or wanted. Wider than looksHiring: for lists that want none. */
+export const aboutJobs = (post: string) => HIRING.test(plain(post)) || SEEKING.test(plain(post));
+
 /** Orders posts so the most promising are read when there are too many. */
 export function postRank(post: FeedPost, settings: Settings): number {
   const text = plain(post.text).toLowerCase();

@@ -1,4 +1,4 @@
-import { desc, eq, inArray, lt, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, lt, ne, or, sql } from "drizzle-orm";
 import type {
   ActivityItem,
   Connections,
@@ -6,14 +6,17 @@ import type {
   EngageSettings,
   FillSession,
   Job,
+  OutreachItem,
+  PeopleList,
   Post,
+  Poster,
   Run,
   Settings,
   Snapshot,
   TaskName,
   TaskState,
 } from "../core/types.ts";
-import { NO_HABITS, type SsiState } from "../core/ssi.ts";
+import { NO_HABITS, WINDOW_DAYS, type SsiState } from "../core/ssi.ts";
 import { STYLE_NAMES } from "../core/types.ts";
 import type { Db } from "./db/client.ts";
 import * as t from "./db/schema.ts";
@@ -158,6 +161,7 @@ export const TASKS: TaskName[] = [
   "connections",
   "tags",
   "ssi",
+  "people",
   "activity",
 ];
 
@@ -187,6 +191,8 @@ const scanTime = (saved: Partial<Settings["jobs"]> | undefined) =>
     : {};
 
 const IDLE: TaskState = { last: null, next: null, running: false, message: null, ok: null };
+
+const DAY = 86_400_000;
 
 type Table = typeof t.posts | typeof t.engagements;
 
@@ -413,6 +419,69 @@ export class Store {
     this.changed();
   }
 
+  /** Everyone and everything ever listed. */
+  async outreach(): Promise<OutreachItem[]> {
+    const rows = await this.db.select({ data: t.people.data }).from(t.people);
+    return rows.map((row) => row.data);
+  }
+
+  async outreachItem(id: string): Promise<OutreachItem | null> {
+    const [row] = await this.db.select().from(t.people).where(eq(t.people.id, id));
+    return row?.data ?? null;
+  }
+
+  async saveOutreach(items: OutreachItem[]) {
+    if (items.length)
+      await this.db.transaction(async (tx) => {
+        for (const data of items) {
+          const { id, kind, status, day, doneAt } = data;
+          const row = { kind, status, day, doneAt, data };
+          await tx
+            .insert(t.people)
+            .values({ id, ...row })
+            .onConflictDoUpdate({ target: t.people.id, set: row });
+        }
+      });
+    this.changed();
+  }
+
+  async peopleList(): Promise<PeopleList> {
+    const day = await this.getMeta<string>("peopleDay");
+    const [items, ticks] = await Promise.all([
+      this.db
+        .select({ data: t.people.data })
+        .from(t.people)
+        .where(eq(t.people.day, day ?? "")),
+      this.db
+        .select({ kind: t.people.kind, at: t.people.doneAt })
+        .from(t.people)
+        .where(
+          and(
+            eq(t.people.status, "done"),
+            or(eq(t.people.kind, "group"), gt(t.people.doneAt, Date.now() - WINDOW_DAYS * DAY)),
+          ),
+        ),
+    ]);
+    return {
+      day,
+      items: items.map((row) => row.data).sort((a, b) => a.createdAt - b.createdAt),
+      ticks: ticks.map(({ kind, at }) => ({ kind, at: at ?? 0 })),
+    };
+  }
+
+  /** People seen in your list of connections, and when it was last opened. */
+  async connectionsSeen(): Promise<{ at: number; people: Pick<Poster, "name" | "url">[] }> {
+    return (await this.getMeta("connections")) ?? { at: 0, people: [] };
+  }
+
+  /** The list is read from the top, so what earlier readings saw is kept. */
+  async sawConnections(people: Pick<Poster, "name" | "url">[]) {
+    const all = new Map(
+      [...people, ...(await this.connectionsSeen()).people].map((person) => [person.url, person]),
+    );
+    await this.setMeta("connections", { at: Date.now(), people: [...all.values()].slice(0, 5000) });
+  }
+
   async saveActivity(items: ActivityItem[]) {
     if (!items.length) return;
     // A note or a used item keeps its link to the post that used it.
@@ -496,7 +565,7 @@ export class Store {
 
   async snapshot(): Promise<Snapshot> {
     const { db } = this;
-    const [settings, posts, engagements, jobs, runs, connections, ssi] = await Promise.all([
+    const [settings, posts, engagements, jobs, runs, connections, ssi, people] = await Promise.all([
       this.settings(),
       db.select().from(t.posts).orderBy(desc(t.posts.createdAt)).limit(120),
       db.select().from(t.engagements).orderBy(desc(t.engagements.createdAt)).limit(80),
@@ -515,6 +584,7 @@ export class Store {
       db.select().from(t.runs).orderBy(desc(t.runs.startedAt)).limit(60),
       this.connections(),
       this.ssi(),
+      this.peopleList(),
     ]);
     return {
       settings,
@@ -525,6 +595,7 @@ export class Store {
       tasks: this.tasks(),
       connections,
       ssi,
+      people,
       filling: this.filling(),
     };
   }

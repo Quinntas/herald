@@ -40,7 +40,7 @@ import {
 } from "@core/openings.ts";
 import { formAddress } from "@core/fill.ts";
 import { siteLabel, siteOf, TAG_LABEL, tagsOf, tagText, type Tag } from "@core/tags.ts";
-import { act, api, report, useSnapshot } from "../lib/data.ts";
+import { act, api, copyAndOpen, useSnapshot } from "../lib/data.ts";
 import { flushAll, useAutoGrow, useDraft } from "../lib/hooks.ts";
 import { href, Link, navigate, setQuery, useLocation } from "../lib/router.tsx";
 import { shortDate, when } from "../ui/bits.tsx";
@@ -872,14 +872,8 @@ function MessageComposer({
   );
   const grow = useAutoGrow(draft.value.body);
   const connected = job.poster?.degree === 1;
-  const copyAndOpen = async (text: string) => {
-    // Copied first: the browser refuses once the new tab has taken over.
-    const copied = await navigator.clipboard.writeText(text).then(
-      () => true,
-      () => false,
-    );
-    if (!copied) return report(new Error("Could not copy. Select the text and copy it yourself."));
-    window.open(recipientUrl(job), "_blank", "noopener");
+  const send = async (text: string) => {
+    await copyAndOpen(text, recipientUrl(job));
     void flushAll();
   };
   const long = draft.value.note.length > NOTE_MAX;
@@ -930,11 +924,11 @@ function MessageComposer({
       )}
       <Flags flags={job.flags} />
       <div className="flex flex-wrap items-center gap-2 pt-1">
-        <Button variant="primary" onClick={() => void copyAndOpen(draft.value.body)}>
+        <Button variant="primary" onClick={() => void send(draft.value.body)}>
           <Copy /> Copy message, {job.poster ? `open ${job.poster.name}` : "find a recruiter"}
         </Button>
         {!connected && (
-          <Button disabled={long} onClick={() => void copyAndOpen(draft.value.note)}>
+          <Button disabled={long} onClick={() => void send(draft.value.note)}>
             <Copy /> Copy note
           </Button>
         )}

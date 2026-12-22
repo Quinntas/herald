@@ -7,6 +7,7 @@ import {
   type SsiReading,
   type SsiState,
 } from "./ssi.ts";
+import type { Tick } from "./types.ts";
 
 const DAY = 86_400_000;
 const NOW = Date.UTC(2026, 11, 22);
@@ -40,6 +41,7 @@ const estimate = (state: Partial<SsiState>, over: Partial<SsiInput> = {}) =>
     profile: { headline: "", about: "", photo: null } as unknown as SsiInput["profile"],
     posts: [],
     engagements: [],
+    ticks: [],
     now: NOW,
     ...over,
   });
@@ -149,6 +151,65 @@ describe("a real score", () => {
     expect(Math.abs(known.total - 70)).toBeLessThanOrEqual(2);
     const moved = (name: PillarName) => pillar(known, name) - pillar(plain, name);
     expect(moved("find")).toBeGreaterThan(moved("brand"));
+  });
+});
+
+describe("what you ticked in the People list", () => {
+  const ticks = (kind: Tick["kind"], count: number, every = 1): Tick[] =>
+    Array.from({ length: count }, (_, index) => ({ kind, at: NOW - (index * DAY) / every - 1000 }));
+  const signal = (label: string, state: Partial<SsiState>, list: Tick[]) => {
+    const found = estimate(state, { ticks: list })
+      .pillars.flatMap(({ signals }) => signals)
+      .find((item) => item.label === label);
+    if (!found) throw new Error(label);
+    return found;
+  };
+  const LABELS = {
+    connect: ["People searches", "Profiles you open", "Days you are active"],
+    react: ["Reactions you leave", "Days you are active"],
+    message: ["Messages and replies", "Days you are active"],
+    group: ["Groups", "Days you are active"],
+    endorse: ["Messages and replies", "Days you are active"],
+  };
+
+  test("raises what it is about from the first tick, and nothing else", () => {
+    const all = (list: Tick[]) =>
+      new Map(estimate({}, { ticks: list }).pillars.flatMap(({ signals }) => signals.map((one) => [one.label, one.points]))); // prettier-ignore
+    const before = all([]);
+    for (const [kind, labels] of Object.entries(LABELS)) {
+      const after = all(ticks(kind as Tick["kind"], 1));
+      const raised = [...after].filter(([label, points]) => points > (before.get(label) ?? 0));
+      expect(raised.map(([label]) => label).sort()).toEqual(labels.toSorted());
+      expect([...after].every(([label, points]) => points >= (before.get(label) ?? 0))).toBe(true);
+    }
+  });
+
+  test("what you typed stands until the ticks alone are more, and the two are never added", () => {
+    const searches = 5;
+    const state = { habits: { ...NO_HABITS, searches } };
+    const label = "People searches";
+    const typed = signal(label, state, []);
+    // 5 a week is 64 in 90 days.
+    expect(signal(label, state, ticks("connect", 60, 5))).toEqual(typed);
+    const more = signal(label, state, ticks("connect", 100, 5));
+    expect(more.points).toBeGreaterThan(typed.points);
+    expect(more.detail).toBe("100 searches ticked in People, more than you said");
+    const same = { habits: { ...NO_HABITS, searches: (100 * 7) / 90 } };
+    expect(more.points).toBeCloseTo(signal(label, same, []).points, 5);
+  });
+
+  test("a day is never counted as both ticked and typical", () => {
+    const daily = signal("Days you are active", {}, ticks("react", 90));
+    expect(daily.points).toBeLessThanOrEqual(daily.max);
+    expect(daily.points).toBeGreaterThan(6.9);
+  });
+
+  test("reactions the weekly reading already saw are not added again", () => {
+    const read = reading({ at: NOW - 2 * DAY, reactions: 10 });
+    const list = ticks("react", 5);
+    expect(signal("Reactions you leave", { reading: read }, list).detail).toBe(
+      "12 reactions in 90 days",
+    );
   });
 });
 

@@ -109,6 +109,19 @@ export async function act(path: string, body: unknown, done?: string): Promise<b
   }
 }
 
+/** Copies the text, if there is one, and opens a page in a new tab for you to use it on. */
+export async function copyAndOpen(text: string, url: string) {
+  // Copied first: the browser refuses once the new tab has taken over.
+  const copied =
+    !text ||
+    (await navigator.clipboard.writeText(text).then(
+      () => true,
+      () => false,
+    ));
+  if (!copied) return report(new Error("Could not copy. Select the text and copy it yourself."));
+  window.open(url, "_blank", "noopener");
+}
+
 let events: EventSource | null = null;
 
 function showLocked() {

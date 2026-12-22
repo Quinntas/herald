@@ -795,6 +795,20 @@ export function createApp(options: AppOptions) {
         return ok();
       }
 
+      case "POST /api/people/mark": {
+        const input = await body(
+          request,
+          z.object({ id: text(400).min(1), status: z.enum(["open", "done", "skipped"]) }),
+        );
+        await tasks.markPerson(input.id, input.status);
+        return ok();
+      }
+      case "POST /api/people/edit": {
+        const input = await body(request, z.object({ id: text(400).min(1), text: text(4000) }));
+        await tasks.editPerson(input.id, input.text);
+        return ok();
+      }
+
       case "POST /api/cv/upload": {
         const name = (query.get("name") ?? "").replace(/[\\/:*?"<>|]/g, "_").slice(0, 160);
         if (!/\.(pdf|docx)$/i.test(name))

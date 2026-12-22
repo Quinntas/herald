@@ -1,5 +1,5 @@
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import type { ActivityItem, Engagement, Job, Post, Run } from "../../core/types.ts";
+import type { ActivityItem, Engagement, Job, OutreachItem, Post, Run } from "../../core/types.ts";
 
 /**
  * Each record keeps its full shape as JSON, with the few fields that queries filter or sort on
@@ -70,4 +70,18 @@ export const runs = sqliteTable(
     data: text({ mode: "json" }).$type<Run>().notNull(),
   },
   (table) => [index("runs_started").on(table.startedAt)],
+);
+
+/** The People list. Rows stay after their day, so nobody is listed twice and the ticks add up. */
+export const people = sqliteTable(
+  "people",
+  {
+    id: text().primaryKey(),
+    kind: text().$type<OutreachItem["kind"]>().notNull(),
+    status: text().notNull(),
+    day: text().notNull(),
+    doneAt: integer("done_at"),
+    data: text({ mode: "json" }).$type<OutreachItem>().notNull(),
+  },
+  (table) => [index("people_day").on(table.day), index("people_done").on(table.doneAt)],
 );

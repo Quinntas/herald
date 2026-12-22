@@ -288,6 +288,53 @@ test("fills in a whole form, one approved step at a time", async () => {
   expect(filler.state).toBeNull();
 }, 60_000);
 
+test("writes an answer again with what you say, and types it in only once approved", async () => {
+  await open("/");
+  const state = await press("Apply now");
+  const key = (label: string) => state.fields.find((field) => field.label === label)?.key ?? "";
+  const left = key("Why did you leave your last job?");
+
+  answers = [{ number: 1, known: false, source: "", values: [], why: "Only you know why" }];
+  expect(await filler.redraft(state.step, left, "", "")).toEqual({
+    value: null,
+    why: "Only you know why",
+  });
+  answers = [
+    { number: 1, known: true, source: "you", values: ["The team was closed."], why: "You said so" },
+  ];
+  const draft = await filler.redraft(state.step, left, "Old words", "the team was closed");
+  expect(draft).toEqual({ value: "The team was closed.", why: "You said so" });
+  const prompt = asked.at(-1)?.prompt ?? "";
+  expect(prompt).toContain("Old words");
+  expect(prompt).toContain("the team was closed");
+  expect(prompt.split("=== Questions")[1]).not.toContain("Years with Go");
+  // The rest of the form stays as it was, and nothing is on the page yet.
+  expect(filler.state).toMatchObject({ step: state.step, phase: "answers" });
+  expect(await browser.contexts().at(-1)?.pages()[0]?.inputValue("textarea")).toBe("");
+
+  // Longer than the page takes: cut after a whole sentence.
+  answers = [{ number: 1, known: true, source: "you", values: ["One more. ".repeat(40)], why: "" }];
+  const long = await filler.redraft(state.step, left, "", "");
+  expect(long.value?.length).toBeLessThanOrEqual(200);
+
+  for (const label of ["Gender", "Full name", "I agree to the privacy policy"])
+    await expect(filler.redraft(state.step, key(label), "", "")).rejects.toThrow("yours");
+  await expect(filler.redraft(state.step - 1, left, "", "")).rejects.toThrow("changed");
+
+  const done = await approve({
+    "Why did you leave your last job?": draft.value,
+    "I agree to the privacy policy": "yes",
+  });
+  expect(done.fields.find((field) => field.key === left)).toMatchObject({
+    value: "The team was closed.",
+    from: "redraft",
+    filled: true,
+  });
+  // Claude's words are not kept as an answer of yours.
+  const kept = (await store.settings()).strider.answers.map((item) => item.question);
+  expect(kept).not.toContain("Why did you leave your last job?");
+}, 60_000);
+
 test("goes through steps, and asks about questions an answer brings up", async () => {
   await open("/steps");
   let state = await approve({ "Can you travel?": "Yes" });

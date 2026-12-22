@@ -287,7 +287,7 @@ export interface FillField {
   limit: number | null;
   value: FillValue;
   /** Who answered. "page": it was already on the page. */
-  from: "profile" | "cv" | "saved" | "page" | "you" | null;
+  from: "profile" | "cv" | "saved" | "page" | "you" | "redraft" | null;
   basis: string;
   /** Not something to be answered for you: consent, race, health, identity numbers. */
   personal: boolean;

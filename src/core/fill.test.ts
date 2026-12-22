@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   basicAnswer,
   buttonKind,
+  canRedraft,
   fillProblem,
   fitValue,
   formAddress,
@@ -162,3 +163,15 @@ test("opens public websites only, and no page of LinkedIn but a job", () => {
 });
 
 test("plain labels", () => expect(plainLabel("  Full Name *: ")).toBe("Full Name"));
+
+test("only a text to write can be written again", () => {
+  const field = (type: FillField["type"], label: string, personal = false) =>
+    canRedraft({ type, label, personal });
+  expect(field("long", "Cover letter")).toBe(true);
+  expect(field("text", "Why do you want to work here?")).toBe(true);
+  expect(field("text", "Por que você quer trabalhar aqui?")).toBe(true);
+  for (const label of ["Current company", "LinkedIn Profile", "How did you hear about this job?"])
+    expect([label, field("text", label)]).toEqual([label, false]);
+  expect(field("choice", "Why?")).toBe(false);
+  expect(field("long", "Tell us about a disability", true)).toBe(false);
+});

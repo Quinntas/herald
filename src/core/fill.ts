@@ -30,6 +30,14 @@ export const isPersonal = (field: Asked) =>
   (["check", "choice"].includes(field.type) && PROMISE.test(`${field.label} ${field.hint}`)) ||
   /\b(electronic )?signature\b|\bassinatura\b/i.test(field.label);
 
+const WRITTEN =
+  /\b(why|describe|tell|explain|share|describa|descreva|conte|explique|cu[eé]nt[ae]\w*)\b|\bpor ?qu[eê]/i;
+
+/** Whether an answer is a text to write, which Claude may write again, and not a fact or a choice. */
+export const canRedraft = (field: Pick<FillField, "type" | "label" | "personal">) =>
+  !field.personal &&
+  (field.type === "long" || (field.type === "text" && WRITTEN.test(field.label)));
+
 const web = (link: string) => (/^https?:\/\//i.test(link) ? link : `https://${link}`);
 
 /** Your name, how to reach you and your links: read off the profile, never written by a model. */

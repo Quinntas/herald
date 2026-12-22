@@ -888,6 +888,8 @@ export function fillPrompt(
   job: Pick<Job, "title" | "company">,
   page: string,
   fields: FillField[],
+  /** One answer to write again: how it reads now, and what the engineer wants of it. */
+  again?: { now: string; note: string },
 ) {
   const { contact } = settings.profile;
   return {
@@ -909,7 +911,8 @@ export function fillPrompt(
       [
         "Rules for every answer:",
         "- It rests on the CV, the profile or an answer given before. When none of them settles it, set known to false and leave the values empty. A blank is filled in by the engineer in seconds; a wrong answer goes out under their name.",
-        "- Never answer for the engineer on what they are willing or available to do, or why they do it: hours, time zones, on-call, travel, relocation, notice, start date, pay, right to work, visas, current work status, why they left or want to leave a job, what they like about this company, how they heard about it. Known only when they answered that before.",
+        "- Never answer for the engineer on what they are willing or available to do, or facts only they have: hours, time zones, on-call, travel, relocation, notice, start date, pay, right to work, visas, current work status, why they left or want to leave a job, how they heard about it. Known only when they answered that before.",
+        "- Why this role or company: draft it from what the page says about the work and what the CV shows they have done of that kind. Say what they would work on and why it follows from what they did. Claim no feelings, no use of the product, and nothing about the company the page does not say. In 'why', ask them to check it is their reason.",
         "- Years of a skill: add up only the jobs where the CV itself names that skill, without counting overlapping months twice. Round down. A skill the CV does not name is not known: do not answer 0 and do not count a similar one.",
         "- A question about something the CV does not show, or with a part the CV does not answer, is not known. Say in 'why' what is missing.",
         "- A list to search, or with no options given, is looked up by name: answer with the plain name, such as a city or a university.",
@@ -939,7 +942,20 @@ export function fillPrompt(
             .join("\n"),
         )
         .join("\n")}`,
-    ].join("\n\n"),
+      again &&
+        [
+          "=== Write this answer again",
+          again.now
+            ? `It reads now:\n${again.now}\nWrite it in other words and with another opening${again.note ? "" : ", or about another piece of work that fits as well"}. Keep what the engineer put in it themselves.`
+            : "It is empty so far.",
+          again.note &&
+            `The engineer says about it: ${again.note}\nDo what they ask. What they tell you about themselves is true, and settles the question like the CV does: the source is then 'the engineer said so'. Add nothing to it that neither they nor the CV say.`,
+        ]
+          .filter(Boolean)
+          .join("\n\n"),
+    ]
+      .filter(Boolean)
+      .join("\n\n"),
   };
 }
 

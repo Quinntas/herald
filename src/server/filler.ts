@@ -3,6 +3,7 @@ import type { BrowserContext, Frame, Page } from "playwright";
 import {
   basicAnswer,
   buttonKind,
+  canRedraft,
   fillProblem,
   fitValue,
   isEmpty,
@@ -106,17 +107,22 @@ const shapeOf = (view: View) =>
   JSON.stringify([view.spots.map(kindOf), view.presses.map((it) => it.label)]);
 
 /** The fields with what you changed in them. */
-const withYours = (fields: FillField[], values: Record<string, FillValue>) =>
+const withYours = (
+  fields: FillField[],
+  values: Record<string, FillValue>,
+  drafted: Map<string, string>,
+) =>
   fields.map((field): FillField => {
     const given = values[field.key];
     if (given === undefined) return field;
     const value = isEmpty(given, field.type) && field.type !== "check" ? null : given;
     if (JSON.stringify(value) === JSON.stringify(field.value)) return field;
+    const why = typeof value === "string" ? drafted.get(value) : undefined;
     return {
       ...field,
       value,
-      from: value === null ? null : "you",
-      basis: "",
+      from: value === null ? null : why === undefined ? "you" : "redraft",
+      basis: why ?? "",
       problem: fillProblem(field, value),
     };
   });
@@ -125,6 +131,8 @@ export class Filler {
   state: FillSession | null = null;
   picture: Uint8Array<ArrayBuffer> | null = null;
   private window: Window | null = null;
+  /** What Claude wrote when asked again, with why. Approved as it is, it is not your own words. */
+  private readonly drafted = new Map<string, string>();
   /** The posting: the longest text seen on the way to the form. */
   private about = "";
   private busy: Promise<void> = Promise.resolve();
@@ -171,6 +179,7 @@ export class Filler {
     this.mustBeFree();
     const id = crypto.randomUUID();
     this.about = "";
+    this.drafted.clear();
     this.state = {
       id,
       step: 0,
@@ -482,10 +491,10 @@ export class Filler {
     return field;
   }
 
-  private async askClaude(open: FillField[], all: FillField[], settings: Settings) {
+  /** Has Claude answer the questions given, or write one of them again. */
+  private async ask(open: FillField[], settings: Settings, again?: { now: string; note: string }) {
     const { store, llm } = this.deps;
-    const { state } = this;
-    if (!state) return;
+    const state = this.state as FillSession;
     const { over } = this.mustWindow();
     const found = state.jobId ? await store.job(state.jobId) : null;
     const cvs = (
@@ -498,13 +507,42 @@ export class Filler {
         { title: state.title, company: state.company },
         [found?.description, this.about].filter(Boolean).join("\n\n").slice(0, 9000),
         open,
+        again,
       ),
       schema: fillSchema,
       model: settings.llm.model,
       effort: settings.llm.effort,
-      label: "application form",
+      label: again ? "form answer" : "application form",
     });
-    const result = await Promise.race([asked, over]);
+    return Promise.race([asked, over]);
+  }
+
+  /**
+   * Writes one answer again, or for the first time, with what you say about it. It comes back to
+   * you and is not on the page: like any other answer, it is typed in once you approve.
+   */
+  async redraft(step: number, key: string, now: string, note: string) {
+    const state = this.at(step);
+    const field = state.fields.find((item) => item.key === key);
+    if (state.phase !== "answers" || !field)
+      throw new TaskError("The form changed. Look at it again");
+    if (!canRedraft(field)) throw new TaskError("This one is yours to answer");
+    if (this.deps.llm.mode === "none") throw new TaskError("Connect Claude first");
+    const settings = await this.deps.store.settings();
+    const { answers } = await this.ask([field], settings, { now: now.trim(), note: note.trim() });
+    const answer = answers.find((item) => item.number === 1);
+    const why = fitText(answer?.why.trim() ?? "", 300);
+    const text = answer?.known && answer.source.trim() ? (answer.values[0]?.trim() ?? "") : "";
+    const value = fitValue(field, [field.limit ? fitText(text, field.limit) : text]);
+    if (typeof value !== "string") return { value: null, why };
+    this.drafted.set(value, why);
+    return { value, why };
+  }
+
+  private async askClaude(open: FillField[], all: FillField[], settings: Settings) {
+    const { state } = this;
+    if (!state) return;
+    const result = await this.ask(open, settings);
     if (this.state?.id !== state.id) return;
     this.update({
       title: state.title || result.role.slice(0, 160),
@@ -538,7 +576,7 @@ export class Filler {
   }
 
   reread(step: number, values: Record<string, FillValue> = {}) {
-    const fields = withYours(this.at(step).fields, values);
+    const fields = withYours(this.at(step).fields, values, this.drafted);
     this.work("Reading the page again", () => this.look(fields));
   }
 
@@ -554,7 +592,7 @@ export class Filler {
     if (state.phase !== "answers") throw new TaskError("There is nothing to fill in here");
     const settings = await this.deps.store.settings();
     // What went wrong the last time it was typed in is no reason not to try again.
-    const fields = withYours(state.fields, values).map((field) => ({
+    const fields = withYours(state.fields, values, this.drafted).map((field) => ({
       ...field,
       problem: fillProblem(field, field.value),
     }));

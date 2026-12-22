@@ -1,4 +1,4 @@
-import { desc, eq, inArray, lt, ne, sql } from "drizzle-orm";
+import { desc, eq, inArray, lt, ne, or, sql } from "drizzle-orm";
 import type {
   ActivityItem,
   Connections,
@@ -431,7 +431,13 @@ export class Store {
       db
         .select({ data: t.jobs.data })
         .from(t.jobs)
-        .where(ne(t.jobs.status, "dismissed"))
+        // The ones you hid can be brought back. The many Herald turned down never leave the server.
+        .where(
+          or(
+            ne(t.jobs.status, "dismissed"),
+            sql`json_extract(${t.jobs.data}, '$.hiddenAt') is not null`,
+          ),
+        )
         .orderBy(desc(t.jobs.foundAt))
         .limit(800),
       db.select().from(t.runs).orderBy(desc(t.runs.startedAt)).limit(60),

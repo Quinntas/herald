@@ -524,7 +524,11 @@ function Palette({
   const jobs =
     needle.length >= 2
       ? snapshot.jobs
-          .filter((job) => `${job.title} ${job.company}`.toLowerCase().includes(needle))
+          .filter(
+            (job) =>
+              job.status !== "dismissed" &&
+              `${job.title} ${job.company}`.toLowerCase().includes(needle),
+          )
           .slice(0, 5)
       : [];
   const posts =

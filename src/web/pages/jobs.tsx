@@ -219,6 +219,8 @@ export function Jobs() {
                   ) : (
                     "Run a scan to find openings."
                   )
+                ) : view === "dismissed" ? (
+                  "Jobs you mark “Not for me” wait here, in case you want one back."
                 ) : null}
               </Empty>
             </Panel>

@@ -230,6 +230,8 @@ export interface Job {
   poster?: Poster | null;
   /** How the posting says to apply, when it is not an ordinary form: "Comment FULL STACK". */
   how?: string | null;
+  /** When you hid it. Not set on the ones Herald turned down by itself. */
+  hiddenAt?: number | null;
   flags: PrivacyFlag[];
   sentAt: number | null;
   error: string | null;

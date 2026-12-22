@@ -1872,9 +1872,12 @@ export class Tasks {
     if (!found) throw new TaskError("That job no longer exists");
     if (found.job.status === "sent" && status !== "applied")
       throw new TaskError("That application was already sent");
+    // One brought back with something written goes on as a draft, or the next batch would rewrite it.
+    const written = Boolean(found.job.email || found.job.message);
     return this.deps.store.saveJob({
       ...found.job,
-      status,
+      status: status === "new" && written ? "drafted" : status,
+      hiddenAt: status === "dismissed" ? Date.now() : null,
       ...(status === "applied" ? { sentAt: Date.now() } : {}),
     });
   }

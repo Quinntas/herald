@@ -1,0 +1,52 @@
+import type { Job } from "./types.ts";
+
+/** How the jobs page narrows and orders its list. */
+
+/** "listing": a job board's own page. "post": someone writing on LinkedIn that they are hiring. */
+export type OpeningKind = "listing" | "post";
+export const kindOf = (job: Pick<Job, "source">): OpeningKind =>
+  job.source === "linkedin-posts" ? "post" : "listing";
+
+/** "Apply at https://…", as opposed to a link you are asked to send. */
+const APPLY_LINK =
+  /\b(apply|register|sign up|fill|submit)\b.*(https?:\/\/|www\.|lnkd\.in|\b(link|form|site|website|page|portal)\b)/i;
+
+/**
+ * The least work it takes to apply. An address wins, since Herald can write and send that one. A
+ * post that names a link wants its form filled in, even though its author could be messaged. What
+ * is left is a job board, where you apply on the site and usually sign in first.
+ */
+export type ApplyWay = "email" | "message" | "site";
+export function applyWay(job: Pick<Job, "emails" | "poster" | "how">): ApplyWay {
+  if (job.emails.length) return "email";
+  if (job.how && APPLY_LINK.test(job.how)) return "site";
+  return job.poster ? "message" : "site";
+}
+
+export const SORTS = {
+  suggested: "Suggested",
+  score: "Best score",
+  posted: "Newest",
+  found: "Just found",
+  company: "Company",
+} as const;
+export type JobSort = keyof typeof SORTS;
+
+const newest = (a: Job, b: Job) => (b.postedAt ?? b.foundAt) - (a.postedAt ?? a.foundAt);
+/** Jobs nobody scored yet go last. */
+const best = (a: Job, b: Job) => (b.score ?? -1) - (a.score ?? -1);
+
+/** Ready-to-send first, then the best matches, with a lead for the ones with someone to write to. */
+const rank = (job: Job) =>
+  (job.status === "drafted" || job.status === "failed" ? 1000 : 0) +
+  (job.emails.length || job.poster ? 30 : 0) +
+  (job.score ?? 0);
+
+export const compareJobs: Record<JobSort, (a: Job, b: Job) => number> = {
+  suggested: (a, b) => rank(b) - rank(a) || newest(a, b),
+  score: (a, b) => best(a, b) || newest(a, b),
+  posted: (a, b) => newest(a, b) || best(a, b),
+  found: (a, b) => b.foundAt - a.foundAt || best(a, b),
+  company: (a, b) =>
+    a.company.localeCompare(b.company, undefined, { sensitivity: "base" }) || best(a, b),
+};

@@ -348,12 +348,13 @@ function Connections({ snapshot }: { snapshot: Snapshot }) {
   const model = useSettings("llm");
   const visible = useSettings("browserVisible");
   const notify = useSettings("notifyByEmail");
-  const { linkedin, google, browser, llm } = snapshot.connections;
+  const { linkedin, google, browser, strider, llm } = snapshot.connections;
   const origin = location.origin;
   const now = useNow();
   const days = linkedin.expiresAt ? Math.round((linkedin.expiresAt - now) / 86_400_000) : null;
   const [checking, setChecking] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [reusing, setReusing] = useState(false);
   return (
     <Section
       id="connections"
@@ -545,6 +546,76 @@ function Connections({ snapshot }: { snapshot: Snapshot }) {
             <p className="text-2xs text-faint">
               Automating the LinkedIn website is against its user agreement. Herald keeps it to one
               or two comments a week, each approved by you.
+            </p>
+          </div>
+        </Account>
+
+        <Account
+          name="Strider in Herald's Firefox"
+          state={strider.signedIn ? "good" : "quiet"}
+          detail={
+            strider.open
+              ? "A Firefox window is open. Sign in there; Herald notices when you are done."
+              : strider.signedIn
+                ? `Signed in. Invitations are checked on their own${strider.checkedAt ? `, sign-in seen ${when(strider.checkedAt)}` : ""}.`
+                : "Sign in once, and Herald finds your invitations and drafts the forms for you to approve."
+          }
+          actions={
+            strider.signedIn ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => void act("browser/signout", { site: "strider" }, "Signed out")}
+              >
+                <LogOut /> Sign out
+              </Button>
+            ) : (
+              <>
+                {strider.firefoxSession && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    disabled={reusing}
+                    onClick={async () => {
+                      setReusing(true);
+                      await act(
+                        "browser/firefox",
+                        { site: "strider" },
+                        "Using your Firefox sign-in",
+                      );
+                      setReusing(false);
+                    }}
+                  >
+                    <Globe /> {reusing ? "Checking…" : "Use my Firefox sign-in"}
+                  </Button>
+                )}
+                {browser.canShow && (
+                  <Button
+                    size="sm"
+                    variant={strider.firefoxSession ? "plain" : "primary"}
+                    disabled={strider.open || browser.open}
+                    onClick={() =>
+                      void act("browser/signin", { site: "strider" }, "A Firefox window opened")
+                    }
+                  >
+                    <Globe /> Sign in
+                  </Button>
+                )}
+              </>
+            )
+          }
+        >
+          <div className="max-w-xl space-y-1.5 text-2xs text-faint">
+            {!strider.signedIn && (
+              <p>
+                If Google refuses to sign you in from this window, sign in to Strider in your
+                everyday Firefox and reuse that session here.
+              </p>
+            )}
+            <p>
+              Strider has no public way in for programs, and its site asks robots to stay out.
+              Herald checks a few times a day and sends only what you approved, but Strider could
+              still object to it.
             </p>
           </div>
         </Account>

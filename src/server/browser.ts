@@ -10,8 +10,14 @@ import {
   type Response,
 } from "playwright";
 import { DATA_DIR } from "./db/client.ts";
-import { firefoxLinkedInSession, type SessionCookie } from "./firefox.ts";
+import {
+  firefoxLinkedInSession,
+  firefoxStriderSession,
+  hasStriderCookies,
+  type SessionCookie,
+} from "./firefox.ts";
 import { collectLinks, toPosts, type FeedPost, type PostLinks, type RawCard } from "./hiring.ts";
+import { StriderSignedOut, type StriderCall } from "./strider.ts";
 
 /**
  * Two browsers, both Firefox (Playwright's build; `bunx playwright install firefox`):
@@ -20,7 +26,8 @@ import { collectLinks, toPosts, type FeedPost, type PostLinks, type RawCard } fr
  * - A persistent profile in data/firefox where Herald keeps a LinkedIn session: copied from your
  *   everyday Firefox, pasted in Settings, or signed into by hand. Herald uses it to post a
  *   comment you approved when the API refuses, and to read job listings and hiring posts during a
- *   job scan. It never stores your password.
+ *   job scan. It can hold a Strider session too, to read your invitations and send the forms you
+ *   approved. It never stores your password.
  *
  * HERALD_BROWSER=chromium switches both to Chromium (BROWSER_CHANNEL=msedge or chrome to use an
  * installed one).
@@ -46,6 +53,24 @@ export const CAN_SHOW =
 
 export class BrowserError extends Error {
   override name = "BrowserError";
+}
+
+/** The sites Herald's Firefox can be signed in to. Their sessions come and go apart. */
+export type Site = "linkedin" | "strider";
+const COOKIES: Record<Site, RegExp> = {
+  linkedin: /(^|\.)linkedin\.com$/,
+  strider: /(^|\.)onstrider\.com$/,
+};
+const SIGN_IN: Record<Site, string> = {
+  linkedin: "https://www.linkedin.com/login",
+  strider: "https://app.onstrider.com/login",
+};
+const STRIDER = "https://app.onstrider.com/";
+
+/** What Strider's page keeps on `window`: the sign-in service it uses. */
+interface Clerk {
+  loaded?: boolean;
+  session?: { getToken(options: { template: string }): Promise<string | null> } | null;
 }
 
 const CARD = '[role="listitem"][componentkey^="update-card-focus"]';
@@ -184,9 +209,14 @@ export class Browsers {
   /** Open for reading, which can take minutes. Everything that reads shares it, a tab each. */
   private shared: { context: Promise<BrowserContext>; users: number; close: () => void } | null =
     null;
-  signingIn = false;
+  /** The site a sign-in window is open for. */
+  signingIn: Site | null = null;
   signedIn: boolean | null = null;
   checkedAt: number | null = null;
+  strider: { signedIn: boolean | null; checkedAt: number | null } = {
+    signedIn: null,
+    checkedAt: null,
+  };
   onChange: () => void = () => {};
 
   /** Draws HTML to a PNG. The browser stays warm for a minute, for a batch of redraws. */
@@ -257,9 +287,20 @@ export class Browsers {
     return cookies.some((cookie) => cookie.name === "li_at" && cookie.value.length > 10);
   }
 
+  /** By its cookies. Strider itself has the last word, each time Herald asks it something. */
+  private async hasStrider(context: BrowserContext): Promise<boolean> {
+    const cookies = await context.cookies();
+    return hasStriderCookies(cookies.filter(({ domain }) => COOKIES.strider.test(domain)));
+  }
+
+  private sawStrider(signedIn: boolean) {
+    this.strider = { signedIn, checkedAt: Date.now() };
+  }
+
   async checkSession(): Promise<boolean> {
     if (!existsSync(PROFILE)) {
       this.signedIn = false;
+      this.strider.signedIn = false;
       return false;
     }
     // Do not wait minutes for a scan to end just to learn what it already knows.
@@ -269,6 +310,7 @@ export class Browsers {
       try {
         this.signedIn = await this.hasSession(context);
         this.checkedAt = Date.now();
+        this.sawStrider(await this.hasStrider(context));
         return this.signedIn;
       } finally {
         await this.closeProfile();
@@ -283,7 +325,7 @@ export class Browsers {
       await this.closeProfile();
       const context = await this.openProfile(false);
       try {
-        await context.clearCookies({ domain: /linkedin\.com$/ });
+        await context.clearCookies({ domain: COOKIES.linkedin });
         await context.addCookies(cookies);
         const page = context.pages()[0] ?? (await context.newPage());
         await page.goto("https://www.linkedin.com/feed/", {
@@ -294,7 +336,7 @@ export class Browsers {
         const ok =
           !/\/(login|authwall|checkpoint|uas\/)/.test(page.url()) &&
           (await this.hasSession(context));
-        if (!ok) await context.clearCookies({ domain: /linkedin\.com$/ });
+        if (!ok) await context.clearCookies({ domain: COOKIES.linkedin });
         this.signedIn = ok;
         this.checkedAt = Date.now();
         return ok;
@@ -306,7 +348,8 @@ export class Browsers {
   }
 
   /** The session from your everyday Firefox on this computer, when it is signed in. */
-  async useFirefoxSession(): Promise<boolean> {
+  async useFirefoxSession(site: Site = "linkedin"): Promise<boolean> {
+    if (site === "strider") return this.useStriderSession();
     const cookies = firefoxLinkedInSession();
     if (!cookies) throw new BrowserError("Firefox on this computer is not signed in to LinkedIn");
     const ok = await this.importSession(cookies);
@@ -317,52 +360,116 @@ export class Browsers {
     return ok;
   }
 
+  private async useStriderSession(): Promise<boolean> {
+    const cookies = firefoxStriderSession();
+    if (!cookies) throw new BrowserError("Firefox on this computer is not signed in to Strider");
+    return this.exclusive(async () => {
+      await this.closeProfile();
+      const context = await this.openProfile(false);
+      try {
+        await context.clearCookies({ domain: COOKIES.strider });
+        await context.addCookies(cookies);
+        const page = context.pages()[0] ?? (await context.newPage());
+        const ok = await this.openStrider(page);
+        if (!ok) await context.clearCookies({ domain: COOKIES.strider });
+        this.sawStrider(ok);
+        if (!ok)
+          throw new BrowserError(
+            "Strider did not accept the session from Firefox. Open Strider in Firefox once, then try again.",
+          );
+        return true;
+      } finally {
+        await this.closeProfile();
+        this.onChange();
+      }
+    });
+  }
+
+  /** Opens Strider in this tab and says whether it knows you. */
+  private async openStrider(page: Page): Promise<boolean> {
+    await page.goto(STRIDER, { waitUntil: "domcontentloaded", timeout: 45_000 });
+    // Signed out, Strider moves to its sign-in page meanwhile, so the wait has to survive that.
+    const until = Date.now() + 30_000;
+    while (Date.now() < until) {
+      const known = await this.striderKnows(page);
+      if (known !== null) return known;
+      await pause(300, 300);
+    }
+    throw new BrowserError("Strider did not finish loading. Herald tries again later");
+  }
+
+  /** Null while the page is not ready to say. */
+  private striderKnows(page: Page): Promise<boolean | null> {
+    return page
+      .evaluate(() => {
+        const clerk = (window as { Clerk?: Clerk }).Clerk;
+        return clerk?.loaded ? Boolean(clerk.session) : null;
+      })
+      .catch(() => null);
+  }
+
   /**
-   * Opens a visible window on LinkedIn's sign-in page and waits up to ten minutes for you to
+   * Opens a visible window on the site's sign-in page and waits up to ten minutes for you to
    * finish. Returns at once; the status updates when the window closes.
    */
-  startSignIn() {
-    if (this.signingIn) return;
+  startSignIn(site: Site = "linkedin") {
+    if (this.signingIn === site) return;
+    if (this.signingIn) throw new BrowserError("Finish in the sign-in window that is open first");
     if (!CAN_SHOW)
       throw new BrowserError(
-        "There is no screen here. Paste the session instead, or run `bun run sync` on your computer.",
+        site === "strider"
+          ? "There is no screen here. Strider needs Herald to run on your own computer."
+          : "There is no screen here. Paste the session instead, or run `bun run sync` on your computer.",
       );
-    this.signingIn = true;
+    this.signingIn = site;
     this.onChange();
     void this.exclusive(async () => {
       await this.closeProfile();
       const context = await this.openProfile(true);
       try {
         const page = context.pages()[0] ?? (await context.newPage());
-        await page.goto("https://www.linkedin.com/login", { waitUntil: "domcontentloaded" });
+        await page.goto(SIGN_IN[site], { waitUntil: "domcontentloaded" });
+        // Strider is asked in its own pages: a sign-in with Google leaves them and comes back.
+        const done = async () => {
+          if (site === "linkedin") return this.hasSession(context).catch(() => false);
+          for (const tab of context.pages())
+            if (tab.url().startsWith(STRIDER) && (await this.striderKnows(tab))) return true;
+          return false;
+        };
         const until = Date.now() + 10 * 60_000;
+        let ok = false;
         while (Date.now() < until && this.profile) {
-          if (await this.hasSession(context).catch(() => false)) {
+          ok = await done();
+          if (ok) {
             await pause(2500, 3000);
             break;
           }
           await pause(1500, 1500);
         }
-        this.signedIn = this.profile ? await this.hasSession(context).catch(() => false) : false;
-        this.checkedAt = Date.now();
+        if (site === "strider") this.sawStrider(ok);
+        else {
+          this.signedIn = this.profile ? await this.hasSession(context).catch(() => false) : false;
+          this.checkedAt = Date.now();
+        }
       } finally {
         await this.closeProfile();
-        this.signingIn = false;
+        this.signingIn = null;
         this.onChange();
       }
     }).catch((error: unknown) => {
       console.error("[herald] sign-in window failed", error);
-      this.signingIn = false;
+      this.signingIn = null;
       this.onChange();
     });
   }
 
-  async signOut() {
+  async signOut(site: Site = "linkedin") {
     await this.exclusive(async () => {
       const context = await this.openProfile(false);
-      await context.clearCookies();
+      await context.clearCookies({ domain: COOKIES[site] });
       await this.closeProfile();
-      this.signedIn = false;
+      if (site === "strider") this.sawStrider(false);
+      else this.signedIn = false;
       this.onChange();
     });
   }
@@ -400,19 +507,65 @@ export class Browsers {
    * Lends a tab of the signed-in browser, out of sight, to something that reads LinkedIn. A comment
    * search during a job scan gets its own tab instead of waiting for the scan to end.
    */
-  async read<T>(work: (reader: Reader) => Promise<T>): Promise<T> {
+  read<T>(work: (reader: Reader) => Promise<T>): Promise<T> {
+    return this.withTab(async (tab) => {
+      if (!this.signedIn) throw new BrowserError("Herald's Firefox is not signed in to LinkedIn");
+      return work({
+        get: (url) => this.fetchInside(tab, url, "include"),
+        visit: (url) => this.fetchInside(tab, url, "omit"),
+        posts: (url, options) => this.scrollPosts(tab, url, options),
+      });
+    });
+  }
+
+  /**
+   * Lends a way to talk to Strider as you: its page is opened out of sight, and each request goes
+   * out from inside it, the way the page's own do.
+   */
+  askStrider<T>(work: (call: StriderCall) => Promise<T>): Promise<T> {
+    return this.withTab(async (tab, context) => {
+      const signedOut = async () => {
+        // The session ended. Forgetting it keeps the next start from taking it for a good one.
+        await context.clearCookies({ domain: COOKIES.strider });
+        this.sawStrider(false);
+        return new StriderSignedOut("Sign in to Strider in Settings first");
+      };
+      if (!(await this.openStrider(tab))) throw await signedOut();
+      this.sawStrider(true);
+      return work(async (method, path, body) => {
+        const answer = await tab.evaluate(
+          async ({ method, path, body }) => {
+            const { session } = (window as { Clerk?: Clerk }).Clerk ?? {};
+            const token = await session?.getToken({ template: "token-with-email" });
+            if (!token) return null;
+            const response = await fetch(`/api/${path}`, {
+              method,
+              headers: {
+                authorization: `Bearer ${token}`,
+                ...(body === undefined ? {} : { "content-type": "application/json" }),
+              },
+              body: body === undefined ? undefined : JSON.stringify(body),
+              signal: AbortSignal.timeout(30_000),
+            });
+            const json: unknown = await response.json().catch(() => null);
+            return { status: response.status, json };
+          },
+          { method, path, body },
+        );
+        if (!answer) throw await signedOut();
+        return answer;
+      });
+    });
+  }
+
+  private async withTab<T>(work: (tab: Page, context: BrowserContext) => Promise<T>): Promise<T> {
     const shared = (this.shared ??= this.openShared());
     shared.users += 1;
     let page: Page | null = null;
     try {
       const context = await shared.context;
       page = await context.newPage();
-      const tab = page;
-      return await work({
-        get: (url) => this.fetchInside(tab, url, "include"),
-        visit: (url) => this.fetchInside(tab, url, "omit"),
-        posts: (url, options) => this.scrollPosts(tab, url, options),
-      });
+      return await work(page, context);
     } finally {
       await page?.close().catch(() => {});
       shared.users -= 1;
@@ -432,10 +585,8 @@ export class Browsers {
     void this.exclusive(async () => {
       try {
         const context = await this.openProfile(false);
-        if (!(await this.hasSession(context))) {
-          this.signedIn = false;
-          throw new BrowserError("Herald's Firefox is not signed in to LinkedIn");
-        }
+        this.signedIn = await this.hasSession(context);
+        this.checkedAt = Date.now();
         opened.resolve(context);
         await done.promise;
       } catch (error) {

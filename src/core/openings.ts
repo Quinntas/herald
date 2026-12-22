@@ -14,10 +14,12 @@ const APPLY_LINK =
 /**
  * The least work it takes to apply. An address wins, since Herald can write and send that one. A
  * post that names a link wants its form filled in, even though its author could be messaged. What
- * is left is a job board, where you apply on the site and usually sign in first.
+ * is left is a job board, where you apply on the site and usually sign in first. A Strider
+ * invitation is a form Herald fills in and sends.
  */
-export type ApplyWay = "email" | "message" | "site";
-export function applyWay(job: Pick<Job, "emails" | "poster" | "how">): ApplyWay {
+export type ApplyWay = "form" | "email" | "message" | "site";
+export function applyWay(job: Pick<Job, "emails" | "poster" | "how" | "strider">): ApplyWay {
+  if (job.strider) return "form";
   if (job.emails.length) return "email";
   if (job.how && APPLY_LINK.test(job.how)) return "site";
   return job.poster ? "message" : "site";
@@ -39,7 +41,7 @@ const best = (a: Job, b: Job) => (b.score ?? -1) - (a.score ?? -1);
 /** Ready-to-send first, then the best matches, with a lead for the ones with someone to write to. */
 const rank = (job: Job) =>
   (job.status === "drafted" || job.status === "failed" ? 1000 : 0) +
-  (job.emails.length || job.poster ? 30 : 0) +
+  (job.emails.length || job.poster || job.strider ? 30 : 0) +
   (job.score ?? 0);
 
 export const compareJobs: Record<JobSort, (a: Job, b: Job) => number> = {

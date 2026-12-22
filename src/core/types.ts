@@ -157,7 +157,9 @@ export type JobSource =
   | "weworkremotely"
   | "workingnomads"
   | "getonbrd"
-  | "arbeitnow";
+  | "arbeitnow"
+  /** Invitations to you on app.onstrider.com, each with a form to fill in before a deadline. */
+  | "strider";
 
 export type JobStatus =
   | "new"
@@ -204,6 +206,54 @@ export interface JobMessage {
   sentAt: number | null;
 }
 
+export type FormQuestionType = "boolean" | "numeric" | "short_text" | "long_text";
+
+export interface FormQuestion {
+  title: string;
+  description: string;
+  type: FormQuestionType;
+  required: boolean;
+  /** The answer must point at jobs in your Strider profile. */
+  needsExperience: boolean;
+}
+
+/** Strider's own id for a job in your profile, sent back as it came. */
+export type ExperienceId = string | number;
+
+export interface FormAnswer {
+  /** "yes" or "no", a number, or text, as the question asks. Null: nobody answered it yet. */
+  value: string | number | null;
+  experiences: ExperienceId[];
+  /** Who answered: Claude from your CV, an answer you gave before, or you. Null with no value. */
+  from: "cv" | "saved" | "you" | null;
+  /** The line of the CV behind it, or why it is left to you. */
+  basis: string;
+}
+
+/** The form behind a Strider invitation. Herald fills it in; it goes out when you approve it. */
+export interface StriderForm {
+  /** Strider's id for the invitation. */
+  invitation: string;
+  deadline: number | null;
+  questions: FormQuestion[];
+  /** One for each question, in the same order. */
+  answers: FormAnswer[];
+  /** The jobs in your Strider profile, to point answers at. */
+  experiences: { id: ExperienceId; label: string }[];
+  /** Why it cannot be sent from here, such as an incomplete Strider profile. */
+  blocked: string | null;
+  /** Worth knowing before you say yes, such as pay below your minimum. */
+  note: string | null;
+  /** When the reminder about the deadline went out. */
+  remindedAt: number | null;
+}
+
+/** Something you answered yourself on a form, given to Claude the next time it is asked. */
+export interface SavedAnswer {
+  question: string;
+  value: string | number;
+}
+
 /** Longest note LinkedIn takes with a connection request on a free account. */
 export const NOTE_MAX = 200;
 
@@ -232,6 +282,8 @@ export interface Job {
   how?: string | null;
   /** When you hid it. Not set on the ones Herald turned down by itself. */
   hiddenAt?: number | null;
+  /** Only on Strider invitations. */
+  strider?: StriderForm;
   flags: PrivacyFlag[];
   sentAt: number | null;
   error: string | null;
@@ -261,6 +313,8 @@ export type TaskName =
   | "jobs"
   /** Application emails and messages for the best open matches. Runs when asked, and ends every job scan. */
   | "applications"
+  /** New invitations on Strider, and what became of the ones already here. */
+  | "strider"
   | "activity";
 
 /** How far a running task is. `total` is 1 to 100; `step` says what is happening in words. */
@@ -373,6 +427,10 @@ export interface Settings {
     exclude: string[];
     sources: Record<JobSource, boolean>;
   };
+  strider: {
+    everyHours: number;
+    answers: SavedAnswer[];
+  };
   cvs: Cv[];
   llm: {
     model: string;
@@ -403,6 +461,13 @@ export interface Connections {
     /** A window can be shown here; false on a server. */
     canShow: boolean;
     /** Your everyday Firefox on this computer is signed in to LinkedIn. */
+    firefoxSession: boolean;
+  };
+  /** Strider in the same Firefox, with the same meanings. */
+  strider: {
+    signedIn: boolean;
+    checkedAt: number | null;
+    open: boolean;
     firefoxSession: boolean;
   };
   t3: {
@@ -493,4 +558,5 @@ export const SOURCE_LABEL: Record<JobSource, string> = {
   workingnomads: "Working Nomads",
   getonbrd: "Get on Board",
   arbeitnow: "Arbeitnow",
+  strider: "Strider",
 };

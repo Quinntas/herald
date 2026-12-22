@@ -2,6 +2,7 @@ import {
   ArrowLeft,
   Briefcase,
   Check,
+  ClipboardList,
   Copy,
   ExternalLink,
   Globe,
@@ -53,6 +54,7 @@ import {
 } from "../ui/kit.tsx";
 import { TaskProgress, WorkProgress } from "../ui/progress.tsx";
 import { JobSettings } from "./jobs-settings.tsx";
+import { StriderFormEditor } from "./strider-form.tsx";
 
 type View = "review" | "contact" | "applied" | "dismissed";
 
@@ -68,6 +70,7 @@ const VIEWS: Record<View, (job: Job) => boolean> = {
 
 const KINDS: Record<OpeningKind, string> = { listing: "Listings", post: "Posts" };
 const WAYS: Record<ApplyWay, string> = {
+  form: "Strider form",
   email: "Email",
   message: "Message",
   site: "Website",
@@ -256,13 +259,23 @@ export function Jobs() {
       title="Jobs"
       lead="Openings from LinkedIn and job boards, scored against your profile. The ones with someone to write to get an email or a LinkedIn message, ready for you to review."
       actions={
-        <Button
-          variant="primary"
-          disabled={task.running}
-          onClick={() => void act("run", { task: "jobs" })}
-        >
-          <Radar /> {task.running ? "Scanning…" : "Scan now"}
-        </Button>
+        <>
+          {snapshot.connections.strider.signedIn && (
+            <Button
+              disabled={snapshot.tasks.strider.running}
+              onClick={() => void act("run", { task: "strider" })}
+            >
+              <ClipboardList /> {snapshot.tasks.strider.running ? "Checking…" : "Check Strider"}
+            </Button>
+          )}
+          <Button
+            variant="primary"
+            disabled={task.running}
+            onClick={() => void act("run", { task: "jobs" })}
+          >
+            <Radar /> {task.running ? "Scanning…" : "Scan now"}
+          </Button>
+        </>
       }
     >
       <Tabs
@@ -273,6 +286,7 @@ export function Jobs() {
       />
       <TaskProgress name="jobs" />
       <TaskProgress name="applications" />
+      <TaskProgress name="strider" />
       {query.tab === "settings" ? <JobSettings /> : openings}
     </Page>
   );
@@ -298,6 +312,7 @@ function Score({ score }: { score: number | null }) {
 }
 
 const WAY_TAG: Record<ApplyWay, { icon: typeof Mail; label: string }> = {
+  form: { icon: ClipboardList, label: "Form to answer" },
   email: { icon: Mail, label: "Email" },
   message: { icon: MessageSquareText, label: "Message" },
   site: { icon: Globe, label: "Apply on site" },
@@ -331,7 +346,7 @@ function JobRow({
           {job.location ? ` · ${job.location}` : ""}
         </div>
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
-          {job.status !== "new" && <JobStatusPill status={job.status} />}
+          {job.status !== "new" && <JobStatusPill job={job} />}
           {job.status === "new" && (
             <span
               className={cx(
@@ -345,6 +360,9 @@ function JobRow({
           <span className="text-2xs text-faint">
             {SOURCE_LABEL[job.source]} · {when(job.postedAt ?? job.foundAt)}
           </span>
+          {job.strider?.deadline && ["new", "drafted", "failed"].includes(job.status) && (
+            <span className="text-2xs text-warn">closes {when(job.strider.deadline)}</span>
+          )}
         </div>
       </div>
     </Link>
@@ -372,22 +390,26 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
   };
   const byEmail = job.emails.length > 0 && job.status !== "dismissed";
   // Anyone can be written to on LinkedIn, so every open job has this one.
-  const byMessage = job.status !== "dismissed";
+  // On Strider it goes through their form.
+  const byMessage = job.status !== "dismissed" && !job.strider;
   const tabs = [
     { name: "description" as const, label: "Description" },
+    ...(job.strider ? [{ name: "form" as const, label: "Strider form" }] : []),
     ...(byEmail
       ? [{ name: "email" as const, label: job.email ? "Application email" : "Apply by email" }]
       : []),
     ...(byMessage ? [{ name: "message" as const, label: "LinkedIn message" }] : []),
   ];
-  const [view, setView] = useState<"description" | "email" | "message">(
+  const [view, setView] = useState<"description" | "form" | "email" | "message">(
     job.status !== "drafted" && job.status !== "failed"
       ? "description"
-      : job.email
-        ? "email"
-        : job.message
-          ? "message"
-          : "description",
+      : job.strider
+        ? "form"
+        : job.email
+          ? "email"
+          : job.message
+            ? "message"
+            : "description",
   );
   const tab = tabs.some((item) => item.name === view) ? view : "description";
 
@@ -463,7 +485,11 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
               size="sm"
               variant="ghost"
               onClick={() => {
-                void act("job/status", { id: job.id, status: "dismissed" }, "Hidden");
+                void act(
+                  "job/status",
+                  { id: job.id, status: "dismissed" },
+                  job.strider ? "Hidden here. It is not declined on Strider" : "Hidden",
+                );
                 setQuery({ id: null });
               }}
             >
@@ -522,6 +548,26 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
           <div className="max-w-[72ch] leading-relaxed whitespace-pre-line">{description}</div>
         )}
       </div>
+
+      {job.strider && (
+        <div
+          role="tabpanel"
+          hidden={tab !== "form"}
+          className="lg:overflow-y-auto [scrollbar-width:thin] min-h-0 flex-1 px-5 py-4 max-md:px-4"
+        >
+          <StriderFormEditor
+            job={job}
+            form={job.strider}
+            busy={busy}
+            onRedraft={() =>
+              void run("form", "job/strider/draft", { id: job.id }, "New answers ready")
+            }
+            onApprove={(seen) =>
+              void run("approve", "job/strider/approve", { id: job.id, ...seen }, "Sending…")
+            }
+          />
+        </div>
+      )}
 
       {byEmail && (
         <div

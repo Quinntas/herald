@@ -13,6 +13,7 @@ import { GoogleError, type Google } from "./google.ts";
 import { LinkedInError, type LinkedIn } from "./linkedin.ts";
 import { LlmError } from "./llm.ts";
 import { TASKS, type Store } from "./store.ts";
+import { StriderError } from "./strider.ts";
 import { MEDIA_DIR, TaskError, type Tasks } from "./tasks.ts";
 
 const DIST = resolve(process.env.HERALD_DIST || join(ROOT, "dist"));
@@ -80,6 +81,12 @@ const engageSchema = z.object({
   minComments: z.number().int().min(0).max(500),
   maxAgeDays: z.number().int().min(1).max(365),
   follow: z.array(z.string().trim().min(1).max(400)).max(80),
+});
+
+const site = z.enum(["linkedin", "strider"]).default("linkedin");
+const formAnswer = z.object({
+  value: z.union([text(4000), z.number()]).nullable(),
+  experiences: z.array(z.union([text(200).min(1), z.number()])).max(60),
 });
 
 /** Pages save only the sections they show, whole. The rest stays as it is. */
@@ -152,7 +159,19 @@ const settingsSchema: z.ZodType<Partial<Settings>> = z
         workingnomads: z.boolean(),
         getonbrd: z.boolean(),
         arbeitnow: z.boolean(),
+        strider: z.boolean(),
       }),
+    }),
+    strider: z.object({
+      everyHours: z.number().int().min(1).max(24),
+      answers: z
+        .array(
+          z.object({
+            question: text(2000).min(1),
+            value: z.union([text(1000), z.number()]),
+          }),
+        )
+        .max(200),
     }),
     cvs: z
       .array(
@@ -624,6 +643,34 @@ export function createApp(options: AppOptions) {
       case "POST /api/job/approve":
         await tasks.approveApplication((await body(request, z.object({ id }))).id);
         return ok();
+      case "POST /api/job/strider/draft":
+        await tasks.draftStrider((await body(request, z.object({ id }))).id);
+        return ok();
+      case "POST /api/job/strider/update": {
+        const input = await body(
+          request,
+          z.object({
+            id,
+            changes: z
+              .array(formAnswer.extend({ index: z.number().int().min(0), question: text(4000) }))
+              .max(100),
+          }),
+        );
+        await tasks.updateStrider(input.id, input.changes);
+        return ok();
+      }
+      case "POST /api/job/strider/approve": {
+        const input = await body(
+          request,
+          z.object({
+            id,
+            questions: z.array(text(4000)).max(100),
+            answers: z.array(formAnswer).max(100),
+          }),
+        );
+        await tasks.approveStrider(input.id, input);
+        return ok();
+      }
       case "POST /api/job/status": {
         const input = await body(
           request,
@@ -661,10 +708,10 @@ export function createApp(options: AppOptions) {
         store.changed();
         return ok();
       case "POST /api/browser/signin":
-        browsers.startSignIn();
+        browsers.startSignIn((await body(request, z.object({ site }))).site);
         return ok();
       case "POST /api/browser/firefox":
-        await browsers.useFirefoxSession();
+        await browsers.useFirefoxSession((await body(request, z.object({ site }))).site);
         return ok();
       case "POST /api/browser/session": {
         const input = await body(request, z.object({ liAt: z.string().trim().min(20).max(2000) }));
@@ -711,7 +758,7 @@ export function createApp(options: AppOptions) {
       case "POST /api/browser/check":
         return json({ signedIn: await browsers.checkSession() });
       case "POST /api/browser/signout":
-        await browsers.signOut();
+        await browsers.signOut((await body(request, z.object({ site }))).site);
         return ok();
     }
     throw new HttpError("Not found", 404);
@@ -812,7 +859,11 @@ export function createApp(options: AppOptions) {
         return json({ error: error.message }, { status: error.status });
       if (error instanceof TaskError || error instanceof LlmError || error instanceof BrowserError)
         return json({ error: error.message }, { status: 400 });
-      if (error instanceof LinkedInError || error instanceof GoogleError)
+      if (
+        error instanceof LinkedInError ||
+        error instanceof GoogleError ||
+        error instanceof StriderError
+      )
         return json({ error: error.message }, { status: 502 });
       console.error(error);
       return json({ error: "Something went wrong on the server" }, { status: 500 });

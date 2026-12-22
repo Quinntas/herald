@@ -11,6 +11,7 @@ export const TASK_LABEL: Record<TaskName, { running: string; idle: string }> = {
   "comment-article": { running: "Finding an article to comment on", idle: "Article comment" },
   jobs: { running: "Scanning for jobs", idle: "Job scan" },
   applications: { running: "Writing applications", idle: "Applications" },
+  strider: { running: "Checking Strider", idle: "Strider check" },
   activity: { running: "Reading your recent work", idle: "Work reading" },
 };
 

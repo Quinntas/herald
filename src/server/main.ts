@@ -9,7 +9,7 @@ import { Auth } from "./auth.ts";
 import { Browsers, CAN_SHOW } from "./browser.ts";
 import { contactIn, CV_DIR, cvText, signatureFor } from "./cv.ts";
 import { DATA_DIR, openDb } from "./db/client.ts";
-import { firefoxLinkedInSession } from "./firefox.ts";
+import { firefoxLinkedInSession, firefoxStriderSession } from "./firefox.ts";
 import { Google } from "./google.ts";
 import { LinkedIn } from "./linkedin.ts";
 import { Llm } from "./llm.ts";
@@ -51,17 +51,27 @@ const google = new Google(
   `${appUrl}/oauth/google/callback`,
 );
 const browsers = new Browsers();
-browsers.onChange = () => store.changed();
 const tasks = new Tasks({ store, llm, linkedin, google, browsers, appUrl });
+// Strider is checked only while signed in there, so signing in or out changes the plan.
+let onStrider = browsers.strider.signedIn;
+browsers.onChange = () => {
+  if (browsers.strider.signedIn === onStrider) return store.changed();
+  onStrider = browsers.strider.signedIn;
+  void tasks.plan().catch(() => store.changed());
+};
 
 store.tasks = () => tasks.states;
 
 // Reading Firefox's cookie database copies a file, so the answer is kept for a few minutes.
-let firefoxCheck = { at: 0, signedIn: false };
-const firefoxSignedIn = () => {
+let firefoxCheck = { at: 0, linkedin: false, strider: false };
+const inFirefox = () => {
   if (Date.now() - firefoxCheck.at > 5 * 60_000)
-    firefoxCheck = { at: Date.now(), signedIn: Boolean(firefoxLinkedInSession()) };
-  return firefoxCheck.signedIn;
+    firefoxCheck = {
+      at: Date.now(),
+      linkedin: Boolean(firefoxLinkedInSession()),
+      strider: Boolean(firefoxStriderSession()),
+    };
+  return firefoxCheck;
 };
 
 store.connections = async () => {
@@ -90,9 +100,15 @@ store.connections = async () => {
     browser: {
       signedIn: browsers.signedIn === true,
       checkedAt: browsers.checkedAt,
-      open: browsers.signingIn,
+      open: browsers.signingIn === "linkedin",
       canShow: CAN_SHOW,
-      firefoxSession: firefoxSignedIn(),
+      firefoxSession: inFirefox().linkedin,
+    },
+    strider: {
+      signedIn: browsers.strider.signedIn === true,
+      checkedAt: browsers.strider.checkedAt,
+      open: browsers.signingIn === "strider",
+      firefoxSession: inFirefox().strider,
     },
     t3: {
       found: t3Found(t3Path),

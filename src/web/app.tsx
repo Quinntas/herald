@@ -2,6 +2,7 @@ import { Command } from "cmdk";
 import {
   BookOpen,
   Briefcase,
+  ClipboardList,
   Ellipsis,
   FileText,
   Inbox as InboxIcon,
@@ -617,6 +618,7 @@ function Palette({
               ],
               ["jobs", "Scan job boards", "search", Radar, "/jobs"],
               ["applications", "Write applications", "draft apply email message", Mail, "/jobs"],
+              ["strider", "Check Strider", "invitations forms apply", ClipboardList, "/jobs"],
             ] as const
           ).map(([task, label, also, Icon, page]) => (
             <Command.Item

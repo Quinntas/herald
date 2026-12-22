@@ -4,9 +4,10 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 /**
- * Your everyday Firefox keeps you signed in to LinkedIn. Herald can reuse that session instead of
- * asking you to sign in again: it reads the LinkedIn cookies from Firefox's cookie database (a
- * copy, so Firefox keeps running) and hands them to its own browser. Nothing else is read.
+ * Your everyday Firefox keeps you signed in to LinkedIn and Strider. Herald can reuse those
+ * sessions instead of asking you to sign in again: it reads the cookies of that one site from
+ * Firefox's cookie database (a copy, so Firefox keeps running) and hands them to its own browser.
+ * Nothing else is read.
  */
 
 export interface SessionCookie {
@@ -68,7 +69,34 @@ export function firefoxProfiles(): string[] {
 const KEEP = /^(li_at|JSESSIONID|bcookie|bscookie|lidc|liap|li_rm|li_mc|lang|li_theme|timezone)$/;
 
 /** The LinkedIn cookies of the first Firefox profile that is signed in, or null. */
-export function firefoxLinkedInSession(): SessionCookie[] | null {
+export const firefoxLinkedInSession = () =>
+  firefoxSession("linkedin.com", KEEP, (cookies) =>
+    cookies.some((cookie) => cookie.name === "li_at" && cookie.value.length > 10),
+  );
+
+/** Strider signs people in with Clerk, which keeps the session in `__client`. */
+const KEEP_STRIDER = /^__(client|session|refresh)/;
+
+/**
+ * Whether these cookies hold a Strider session. `__client_uat` is when you signed in, 0 when you
+ * are signed out; there can be a second one with a suffix.
+ */
+export const hasStriderCookies = (cookies: { name: string; value: string }[]) =>
+  cookies.some((cookie) => cookie.name.startsWith("__client_uat") && Number(cookie.value) > 0);
+
+/** The Strider cookies of the first Firefox profile that is signed in, or null. */
+export const firefoxStriderSession = () =>
+  firefoxSession(
+    "onstrider.com",
+    KEEP_STRIDER,
+    (cookies) => hasStriderCookies(cookies) && cookies.some((cookie) => cookie.name === "__client"),
+  );
+
+function firefoxSession(
+  site: string,
+  keep: RegExp,
+  signedIn: (cookies: SessionCookie[]) => boolean,
+): SessionCookie[] | null {
   for (const profile of firefoxProfiles()) {
     const dir = mkdtempSync(join(tmpdir(), "herald-ff-"));
     try {
@@ -79,9 +107,9 @@ export function firefoxLinkedInSession(): SessionCookie[] | null {
       const db = new Database(join(dir, "cookies.sqlite"));
       const rows = db
         .query(
-          "select name, value, host, path, expiry, isSecure, isHttpOnly, sameSite from moz_cookies where host like '%linkedin.com'",
+          "select name, value, host, path, expiry, isSecure, isHttpOnly, sameSite from moz_cookies where host = ?1 or host like '%.' || ?1",
         )
-        .all() as {
+        .all(site) as {
         name: string;
         value: string;
         host: string;
@@ -94,7 +122,7 @@ export function firefoxLinkedInSession(): SessionCookie[] | null {
       db.close();
       const now = Date.now() / 1000;
       const cookies = rows
-        .filter((row) => KEEP.test(row.name))
+        .filter((row) => keep.test(row.name))
         .map((row) => ({
           name: row.name,
           value: row.value,
@@ -111,8 +139,7 @@ export function firefoxLinkedInSession(): SessionCookie[] | null {
               : "None") as SessionCookie["sameSite"],
         }))
         .filter((cookie) => cookie.expires > now);
-      if (cookies.some((cookie) => cookie.name === "li_at" && cookie.value.length > 10))
-        return cookies;
+      if (signedIn(cookies)) return cookies;
     } catch {
       // A profile Firefox is rewriting right now, or an old format: try the next one.
     } finally {

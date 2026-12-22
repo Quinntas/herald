@@ -3,6 +3,7 @@ import {
   ArrowRight,
   Check,
   ClipboardCheck,
+  Mail,
   MousePointerClick,
   Pencil,
   RefreshCw,
@@ -11,12 +12,21 @@ import {
 } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { canRedraft, fillProblem, formAddress, isEmpty } from "@core/fill.ts";
-import type { Cv, FillButton, FillField, FillSession, FillValue } from "@core/types.ts";
+import type {
+  Cv,
+  FillButton,
+  FillField,
+  FillSession,
+  FillValue,
+  Job,
+  Snapshot,
+} from "@core/types.ts";
 import { act, api, report, useSnapshot } from "../lib/data.ts";
-import { useAutoGrow } from "../lib/hooks.ts";
+import { flushAll, useAutoGrow } from "../lib/hooks.ts";
 import { href, navigate } from "../lib/router.tsx";
 import { Button, cx, Dialog, Field, Input, Panel, Pill, Select, Textarea } from "../ui/kit.tsx";
 import { WorkProgress } from "../ui/progress.tsx";
+import { EmailPanel, useDescription, useRun } from "./application-email.tsx";
 
 /** Opens a form and shows it. The same for an address you paste and for a job's own button. */
 export async function openForm(from: { address: string } | { jobId: string }) {
@@ -26,7 +36,84 @@ export async function openForm(from: { address: string } | { jobId: string }) {
 /** An application form on any website, filled in with you: every step waits for your approval. */
 export function FillForm() {
   const { filling } = useSnapshot();
-  return filling ? <Session key={filling.id} session={filling} /> : <Start />;
+  if (!filling) return <Start />;
+  return filling.byEmail ? (
+    <ByEmail key={filling.id} session={filling} />
+  ) : (
+    <Session key={filling.id} session={filling} />
+  );
+}
+
+/** The page takes applications by email, so what opens is the email and not a window. */
+function ByEmail({ session }: { session: FillSession }) {
+  const snapshot = useSnapshot();
+  const job = snapshot.jobs.find((item) => item.id === session.jobId);
+  const [closing, setClosing] = useState(false);
+  return (
+    <div className="max-w-[760px] space-y-4">
+      <Panel>
+        <div className="flex items-start gap-3">
+          <div className="min-w-0 flex-1">
+            <h2 className="truncate text-lg font-semibold tracking-tight">{session.title}</h2>
+            <p className="truncate text-13 text-soft">
+              <span className="font-medium text-ink">{session.company} </span>
+              <a
+                href={session.address}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hover:underline"
+              >
+                {session.address.replace(/^https?:\/\/(www\.)?/, "")}
+              </a>
+            </p>
+          </div>
+          <Button
+            size="sm"
+            disabled={closing}
+            onClick={async () => {
+              setClosing(true);
+              await flushAll();
+              await act("fill/close", {});
+              setClosing(false);
+            }}
+          >
+            <X /> Close
+          </Button>
+        </div>
+        <p className="mt-3 flex gap-2 text-13 text-soft">
+          <Mail className="mt-0.5 size-3.5 shrink-0" />
+          <span>
+            This one is applied to by email.
+            {job?.how && ` The page says: “${job.how}”`}
+          </span>
+        </p>
+      </Panel>
+      {session.phase === "working" ? (
+        <WorkProgress title={session.doing} step="Matching the posting to your CV" usual={25_000} />
+      ) : (
+        <>
+          {session.error && <Notice tone="bad">{session.error}</Notice>}
+          {job && <JobEmail job={job} snapshot={snapshot} />}
+        </>
+      )}
+    </div>
+  );
+}
+
+function JobEmail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
+  const description = useDescription(job);
+  const { busy, run } = useRun();
+  return (
+    <Panel title="Application email">
+      <EmailPanel
+        job={job}
+        posting={description ?? job.excerpt}
+        snapshot={snapshot}
+        busy={busy}
+        run={run}
+      />
+    </Panel>
+  );
 }
 
 function Start() {
@@ -48,7 +135,10 @@ function Start() {
       >
         <Field
           label="Address of the job or its form"
-          hint={problem ?? "Any website, or a job on LinkedIn that applies on the company's site."}
+          hint={
+            problem ??
+            "Any website, or a job on LinkedIn that applies on the company's site. If it takes applications by email, Herald writes the email instead."
+          }
         >
           {(id) => (
             <div className="flex gap-2">
@@ -184,6 +274,17 @@ function Session({ session }: { session: FillSession }) {
           )}
         </Panel>
 
+        {session.email && !working && !session.closed && !sent && (
+          <div className="flex flex-wrap items-center gap-3 rounded-xl bg-accent-wash/60 py-2 pr-2 pl-3.5 text-13">
+            <span className="min-w-0 flex-1">
+              This page also takes applications by email, at{" "}
+              <span className="font-medium">{session.email}</span>
+            </span>
+            <Button size="sm" disabled={busy} onClick={() => void send("email")}>
+              <Mail /> Send an email instead
+            </Button>
+          </div>
+        )}
         {session.error && (
           <Notice tone="bad">
             {session.error}

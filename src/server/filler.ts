@@ -17,8 +17,9 @@ import {
 } from "../core/fill.ts";
 import { questionKey } from "../core/form.ts";
 import type { FillField, FillSession, FillValue, Job, Settings } from "../core/types.ts";
+import { emailsToApply, type ApplyPage } from "./apply-page.ts";
 import { CV_DIR, cvText } from "./cv.ts";
-import { readForm, type RawField } from "./form-page.ts";
+import { readForm, type RawField, type RawForm } from "./form-page.ts";
 import type { Llm } from "./llm.ts";
 import { fillPrompt, fillSchema } from "./prompts.ts";
 import type { Store } from "./store.ts";
@@ -34,7 +35,7 @@ import { fitText, MOST_ANSWERS, TaskError, type Tasks } from "./tasks.ts";
 export interface FillerDeps {
   store: Store;
   llm: Llm;
-  tasks: Pick<Tasks, "setJobStatus">;
+  tasks: Pick<Tasks, "setJobStatus" | "jobByEmail" | "draftApplication">;
   /** Opens the window the form is filled in. */
   open: () => Promise<BrowserContext>;
   cvFolder?: string;
@@ -56,6 +57,7 @@ interface View {
   alerts: string[];
   lang: string;
   captcha: boolean;
+  whole: RawForm["whole"];
 }
 interface Window {
   context: BrowserContext;
@@ -67,7 +69,15 @@ interface Window {
 
 const CAPTCHA =
   /recaptcha\/(api2|enterprise)\/anchor(?!.*size=invisible)|hcaptcha\.com.*frame=checkbox|challenges\.cloudflare\.com/;
-const EMPTY: View = { spots: [], presses: [], text: "", alerts: [], lang: "", captcha: false };
+const EMPTY: View = {
+  spots: [],
+  presses: [],
+  text: "",
+  alerts: [],
+  lang: "",
+  captcha: false,
+  whole: { text: "", mail: [] },
+};
 /** Answers this short are facts about you. A longer one was written for one company. */
 const WORTH_KEEPING = 300;
 
@@ -105,6 +115,20 @@ function match(fields: FillField[], view: View) {
 }
 const shapeOf = (view: View) =>
   JSON.stringify([view.spots.map(kindOf), view.presses.map((it) => it.label)]);
+
+/**
+ * Where the page says to send an application. A list of openings names an address for each, and
+ * nothing tells which one is meant, so more than two count as none.
+ */
+function mailOf({ whole }: View) {
+  const to = emailsToApply(whole.text, whole.mail);
+  return to.emails.length && to.emails.length <= 2 ? to : null;
+}
+/** An application form, or a button that leads to one, and not a search or a newsletter. */
+const hasForm = (view: View) =>
+  view.spots.some((spot) => spot.type === "file") ||
+  view.spots.length > 2 ||
+  view.presses.some(({ label }) => buttonKind(label, false, false) === "open");
 
 /** The fields with what you changed in them. */
 const withYours = (
@@ -171,9 +195,8 @@ export class Filler {
       throw new TaskError("Another form is open. Finish it or close it first");
   }
 
-  async start({ url, jobId }: { url: string; jobId: string | null }) {
-    const job = jobId ? (await this.deps.store.job(jobId))?.job : undefined;
-    if (jobId && !job) throw new TaskError("That job no longer exists");
+  /** A new session. The one before it goes when its window is gone. */
+  private async begin(url: string, job: Job | undefined): Promise<string> {
     if (this.state?.closed) await this.close();
     await this.closing;
     this.mustBeFree();
@@ -197,7 +220,84 @@ export class Filler {
       closed: false,
       pressed: [],
       picture: 0,
+      email: null,
+      byEmail: false,
     };
+    return id;
+  }
+
+  /** A page that takes applications by email needs no window: the email is written instead. */
+  async startEmail(page: ApplyPage, jobId: string | null) {
+    this.mustBeFree();
+    const job = await this.deps.tasks.jobByEmail(page, jobId);
+    await this.begin(page.url, job);
+    this.writeEmail(job);
+  }
+
+  /** The form on the page stays unsent, and the application goes to the address it also names. */
+  switchToEmail(step: number) {
+    const { email } = this.at(step);
+    if (!email) throw new TaskError("This page names no address to send an application to");
+    this.work("Writing the email", async () => {
+      const { view } = this.mustWindow();
+      await this.leaveForEmail(view, mailOf(view) ?? { emails: [email], how: null });
+    });
+  }
+
+  private async leaveForEmail(view: View, to: Pick<ApplyPage, "emails" | "how">) {
+    const window = this.mustWindow();
+    const { state } = this;
+    if (!state) return;
+    const job = await this.deps.tasks.jobByEmail(
+      {
+        ...to,
+        url: window.page.url(),
+        title: state.title || (await window.page.title().catch(() => "")).slice(0, 160),
+        company: state.company,
+        text: view.whole.text.slice(0, 20_000),
+        form: hasForm(view),
+      },
+      state.jobId,
+    );
+    if (this.state?.id !== state.id) return;
+    // Let go first, so its closing is not taken for you closing it.
+    this.window = null;
+    this.picture = null;
+    this.writeEmail(job);
+    await window.context.close().catch(() => {});
+  }
+
+  /** From here on it is the job's own email, which you check and send like any other. */
+  private writeEmail(job: Job) {
+    const id = this.state?.id;
+    this.update({
+      jobId: job.id,
+      title: job.title,
+      company: job.company,
+      phase: "working",
+      doing: "Writing the email",
+      byEmail: true,
+      closed: true,
+      fields: [],
+      buttons: [],
+      says: null,
+      yours: null,
+      picture: 0,
+    });
+    const written = job.email
+      ? Promise.resolve()
+      : this.deps.tasks.draftApplication(job.id, "email");
+    void written
+      .then(() => null, errorText)
+      .then((error) => {
+        if (this.state?.id === id) this.update({ phase: "next", error });
+      });
+  }
+
+  async start({ url, jobId }: { url: string; jobId: string | null }) {
+    const job = jobId ? (await this.deps.store.job(jobId))?.job : undefined;
+    if (jobId && !job) throw new TaskError("That job no longer exists");
+    const id = await this.begin(url, job);
     this.work("Opening the page", async () => {
       const context = await this.deps.open();
       if (this.state?.id !== id) {
@@ -307,7 +407,13 @@ export class Filler {
         return { captcha: false, form: raw && { frame, raw } };
       }),
     );
-    const view: View = { ...EMPTY, spots: [], presses: [], alerts: [] };
+    const view: View = {
+      ...EMPTY,
+      spots: [],
+      presses: [],
+      alerts: [],
+      whole: { text: "", mail: [] },
+    };
     for (const part of parts) {
       view.captcha ||= part?.captcha ?? false;
       if (!part?.form) continue;
@@ -318,6 +424,8 @@ export class Filler {
       );
       view.text = `${view.text}\n${raw.text}`.trim();
       view.alerts.push(...raw.alerts);
+      view.whole.text = `${view.whole.text}\n${raw.whole.text}`.trim();
+      view.whole.mail.push(...raw.whole.mail);
       view.lang ||= raw.lang;
     }
     return view;
@@ -423,6 +531,10 @@ export class Filler {
   /** Reads the page and answers what it asks. Answers of an earlier look at it are kept. */
   private async look(keep: FillField[] = [], seen?: View) {
     const view = seen ?? (await this.settled());
+    const mail = mailOf(view);
+    // Once something is typed in or sent, it is a form whatever else the page says.
+    if (mail && !keep.length && !hasForm(view) && !SAYS_SENT.test(view.text))
+      return this.leaveForEmail(view, mail);
     await this.openLists(view.spots);
     await this.takePicture();
     const settings = await this.deps.store.settings();
@@ -448,6 +560,7 @@ export class Filler {
       fields: fields.map((field) => ({ ...field, problem: fillProblem(field, field.value) })),
       buttons: this.buttons(view),
       phase: fields.length ? "answers" : "next",
+      email: mail?.emails[0] ?? null,
       ...this.notes(view),
     });
   }

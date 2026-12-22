@@ -7,6 +7,7 @@ import type { Connections, FillSession, FillValue, Job } from "../core/types.ts"
 import { openDb } from "./db/client.ts";
 import { Filler } from "./filler.ts";
 import { DEFAULT_SETTINGS, Store } from "./store.ts";
+import { Tasks } from "./tasks.ts";
 
 /** Pages of a pretend company, in a real Firefox. What is sent to it ends up in `received`. */
 const PAGES: Record<string, string> = {
@@ -68,6 +69,10 @@ const PAGES: Record<string, string> = {
       n.onblur = () => (n.value = n.value || 'Someone');</script>`,
   "/hangs": `<a href="/slow-tab" target="_blank">Apply now</a>`,
   "/slow-tab": `<label>Email *<input name="email"></label><button>Submit</button><iframe src="/never" width="300" height="200"></iframe>`,
+  "/by-email": `<title>Data Engineer</title><div role="dialog" style="position:fixed;bottom:0"><p>Cookies</p><label><input type="checkbox">Ads</label><button>Accept</button></div>
+    <div id="job"></div><script>setTimeout(() => (document.querySelector('#job').innerHTML = '<h1>Data Engineer</h1><p>Send your CV to jobs@example-pay.com</p>'), 300)</script>`,
+  "/either": `<title>Data Engineer</title><p>Send your CV to jobs@example-pay.com or use the form.</p><form><label>Name *<input></label><label>Resume<input type="file"></label><button>Submit</button></form>`,
+  "/many": `<h1>Openings</h1>${["a", "b", "c"].map((it) => `<p>Engineer ${it}</p><a href="mailto:${it}@example-pay.com">Apply</a>`).join("")}<button>More</button>`,
   "/closed": `<h1>Backend Engineer</h1><p>This job posting is closed.</p><button>Share</button>`,
   "/upload": `<form><div id="up"><span>Resume *</span><input type="file"></div><label>Name *<input></label><button>Submit</button></form>
     <script>const up = document.querySelector('#up'), file = up.querySelector('input');
@@ -86,6 +91,7 @@ let filler: Filler;
 let received: Record<string, unknown>[] = [];
 let asked: { system: string; prompt: string }[] = [];
 let statuses: string[][] = [];
+let drafts: string[][] = [];
 let answers: object[] = [];
 
 beforeAll(async () => {
@@ -132,8 +138,9 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  [received, asked, statuses, answers] = [[], [], [], []];
+  [received, asked, statuses, drafts, answers] = [[], [], [], [], []];
   store = new Store(db);
+  const real = new Tasks({ store } as ConstructorParameters<typeof Tasks>[0]);
   store.connections = async () => ({}) as Connections;
   await store.db.run("delete from jobs");
   await store.db.run("delete from meta");
@@ -159,6 +166,8 @@ beforeEach(async () => {
     open: () => browser.newContext(),
     tasks: {
       setJobStatus: async (...args: string[]) => void statuses.push(args),
+      jobByEmail: real.jobByEmail.bind(real),
+      draftApplication: async (...args: string[]) => void drafts.push(args),
     },
     llm: {
       mode: "cli",
@@ -441,3 +450,36 @@ test("a job of Herald's is marked as applied, and a closed window is said so", a
   expect(statuses).toEqual([[job.id, "applied"]]);
   expect(filler.state).toBeNull();
 }, 60_000);
+
+test("a page that only takes emails becomes an email, cookie window or not", async () => {
+  const state = await open("/by-email");
+  expect(state).toMatchObject({ byEmail: true, closed: true, error: null, title: "Data Engineer" });
+  expect(asked).toEqual([]);
+  expect(drafts).toEqual([[state.jobId ?? "", "email"]]);
+  const found = await store.job(state.jobId ?? "");
+  expect(found?.job).toMatchObject({
+    source: "added",
+    status: "new",
+    emails: ["jobs@example-pay.com"],
+    how: "Send your CV to jobs@example-pay.com",
+  });
+  // The same link again is the same job, and the finished session is in nobody's way.
+  expect((await open("/by-email")).jobId).toBe(state.jobId);
+  await store.saveJob({ ...(found?.job as Job), status: "sent" });
+  expect((await open("/by-email")).error).toContain("already applied");
+});
+
+test("with a form and an address, the form opens and the email is one press away", async () => {
+  const state = await open("/either");
+  expect(state).toMatchObject({ byEmail: false, phase: "answers", email: "jobs@example-pay.com" });
+  expect(() => filler.switchToEmail(state.step + 1)).toThrow("changed");
+  filler.switchToEmail(state.step);
+  const next = await ready();
+  expect(next).toMatchObject({ byEmail: true, error: null });
+  expect((await store.job(next.jobId ?? ""))?.job.applyPage).toBe("form");
+  expect(received).toEqual([]);
+});
+
+test("a list of openings does not pick an address for you", async () => {
+  expect(await open("/many")).toMatchObject({ byEmail: false, email: null });
+});

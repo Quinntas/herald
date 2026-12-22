@@ -27,6 +27,7 @@ import type {
 } from "../core/types.ts";
 import { pageName } from "../core/follow.ts";
 import { homeOf, reachOf, type Home } from "../core/places.ts";
+import { applyAddress } from "../core/apply.ts";
 import { recipientProblem, wrongMailbox } from "../core/mailbox.ts";
 import { formIn, NO_TAGS, SMALL, tagsFrom as signsIn } from "../core/tags.ts";
 import {
@@ -41,12 +42,15 @@ import {
 } from "../core/form.ts";
 import { NOTE_MAX, STYLES } from "../core/types.ts";
 import { collectActivity } from "./activity.ts";
+import { companyPage } from "./apply-link.ts";
+import { readApplyPage, withPage, type ApplyPage } from "./apply-page.ts";
 import { BrowserError, type Browsers, type Reader } from "./browser.ts";
 import { Checkpoint } from "./checkpoint.ts";
 import { CARD_HEIGHT, CARD_WIDTH, cardHtml } from "./cards/index.ts";
 import { CV_DIR, cvText } from "./cv.ts";
 import { DATA_DIR } from "./db/client.ts";
 import { discover, opening } from "./discover.ts";
+import { TaskError } from "./errors.ts";
 import { readDiscussion } from "./discussion.ts";
 import { FollowUps, profileKey } from "./followups.ts";
 import type { Google } from "./google.ts";
@@ -132,6 +136,8 @@ const MOST_POSTS = 75;
 /** Postings to a request, and requests at the same time. */
 const PER_ASK = 12;
 const ASKS = 5;
+/** Links in hiring posts followed per scan. */
+const MOST_LINKS = 40;
 
 export const MEDIA_DIR = join(DATA_DIR, "media");
 mkdirSync(MEDIA_DIR, { recursive: true });
@@ -149,9 +155,7 @@ const errorText = (error: unknown): string =>
       ? errorText(error.cause)
       : error.message;
 
-export class TaskError extends Error {
-  override name = "TaskError";
-}
+export { TaskError };
 
 /** The next time the clock shows `hour`, at least `after` from now. Weekends skipped if asked. */
 export function nextSlot(from: number, hour: number, weekdaysOnly: boolean): number {
@@ -259,6 +263,8 @@ export interface Deps {
   appUrl: string;
   /** Where a scan keeps what it has done so far. Tests use their own. */
   scanDir?: string;
+  /** Reads the page a posting links to. Other than the web itself only in tests. */
+  followLink?: (address: string) => Promise<ApplyPage | null>;
 }
 
 const targetFrom = (item: Listed, why: string): Target => ({
@@ -1643,6 +1649,11 @@ export class Tasks {
       progress.stop();
     }
 
+    report(87, "Following the links in hiring posts");
+    await this.readApplyLinks().catch((error: unknown) =>
+      errors.push(`links in posts: ${errorText(error)}`),
+    );
+
     // Emails come last, when it is known which matches are the best.
     const toDraft = await kept(checkpoint, "to-draft", () =>
       this.bestToDraft(settings, settings.jobs.autoDraft),
@@ -2029,6 +2040,70 @@ export class Tasks {
       matched: found.filter((job) => (job.score ?? 0) >= 35).length,
       posts: found.filter((job) => job.source === "linkedin-posts").length,
     };
+  }
+
+  /**
+   * A hiring post often links to a page that says how to apply, and that is where the email is.
+   * Links to LinkedIn's own postings wait until you ask, so your account is not used for them.
+   */
+  async readApplyLinks() {
+    const { store } = this.deps;
+    const open = (await store.jobsWith("new", "drafted"))
+      .filter((job) => job.source === "linkedin-posts" && !job.applyPage && !job.emails.length)
+      .sort((a, b) => b.foundAt - a.foundAt);
+    const linked: { id: string; address: string }[] = [];
+    for (const { id } of open) {
+      if (linked.length >= MOST_LINKS) break;
+      const found = await store.job(id);
+      const address = found && applyAddress(found.job, found.description);
+      if (address) linked.push({ id, address });
+    }
+    await pool(linked, 5, async ({ id, address }) => {
+      // What fails today is tried again at the next scan.
+      const page = await this.followLink(address).catch(() => undefined);
+      if (page === undefined) return;
+      const found = await store.job(id);
+      if (!found) return;
+      if (!page) await store.saveJob({ ...found.job, applyPage: "form" });
+      else {
+        const next = withPage(found.job, found.description, page);
+        await store.saveJob(next.job, next.description);
+      }
+    });
+  }
+
+  private async followLink(address: string) {
+    if (this.deps.followLink) return this.deps.followLink(address);
+    return readApplyPage(await companyPage(address, (async () => null) as Browsers["read"]));
+  }
+
+  /** The job a page is about, ready for its email. One you pasted joins the list. */
+  async jobByEmail(page: ApplyPage, jobId: string | null): Promise<Job> {
+    const { store } = this.deps;
+    const id =
+      jobId ??
+      (await this.allJobs()).find((job) => [job.url, job.form?.url].includes(page.url))?.id;
+    const found = id ? await store.job(id) : null;
+    if (jobId && !found) throw new TaskError("That job no longer exists");
+    const job =
+      found?.job ??
+      toJob({
+        source: "added",
+        externalId: Bun.hash(page.url).toString(36),
+        title: page.title,
+        company: page.company || new URL(page.url).hostname.replace(/^www\./, ""),
+        location: "",
+        remote: /\bremot[eo]\b/i.test(page.text),
+        url: page.url,
+        description: page.text,
+        postedAt: null,
+        salary: null,
+      });
+    if (["scheduled", "sending", "sent", "applied"].includes(job.status))
+      throw new TaskError(`You already applied to this one: ${job.title} at ${job.company}`);
+    const next = withPage(job, found?.description ?? "", page);
+    const status = job.status === "dismissed" ? (job.email ? "drafted" : "new") : job.status;
+    return store.saveJob({ ...next.job, status, hiddenAt: null }, next.description);
   }
 
   /** The best open matches with someone to write to. */

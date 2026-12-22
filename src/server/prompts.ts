@@ -378,6 +378,31 @@ export function scorePrompt(
 }
 
 /**
+ * What gives a generated application away is rarely one word. It is the CV recited in prose, a
+ * number in every sentence and a clever first line, so these rules are mostly about leaving out.
+ */
+const APPLICATION_VOICE = `How everything you write sounds, emails and messages alike:
+- Like the engineer read the posting and typed a reply in ten minutes. If they would not say a sentence out loud to the person reading it, write it the way they would say it.
+- Tell one piece of work properly instead of touching on five: what it was, what they did, how it turned out. A second one only when the posting really needs it, in a sentence. The CV does the listing.
+- At most two numbers about their work in the whole text, never two in one sentence. None is fine.
+- Say it in spoken words, not the CV's: "the nightly import took most of the night and now it's done in 20 minutes", not "cut P95 import latency to 20 minutes". Name only the tools this posting cares about, never a string of them.
+- Do not tell them what their own posting says ("Your role asks for…", "You need someone who…"). They wrote it. Just answer it.
+- Nothing written to impress: no general truths about the field, no neat contrasts ("not X but Y", "the one that demos well and the one people rely on"), no jokes about the posting, no closing line that sums it up. Humor only when it comes by itself, which is rarely.
+- No signposts ("On the product side", "For cost,", "Relevant experience:"), no groups of three, no dashes or semicolons to join sentences. Use contractions. Let some sentences be short and some run on a little.
+- None of: excited, thrilled, passionate, leverage, robust, seamless, end to end, at scale, hardened, aligns, resonates, caught my eye, great fit, "I'd welcome the opportunity", "I'd be glad to".
+- In Portuguese, the way a Brazilian developer writes to a recruiter today: "Oi" or "Olá", "vi a vaga de…", everyday words, English only for terms people really say in English. No "Prezados", "Venho por meio deste", "Espero que esteja bem" or "me coloco à disposição".
+- Sounding human is not a reason to make things up: no feelings about the company, no claim to use its product, no typos on purpose, and nothing about the work the CV does not say, such as what was hard, what was obvious or how it felt.
+
+An example, for the sound only. Its person and facts are made up; do not reuse its sentences or its order:
+"Hi Laura,
+
+I'd like to apply for the backend role. I've been doing pretty much this for the last three years at a delivery company, where I look after the service that assigns orders to drivers.
+
+When I joined it fell over most Friday nights. I ended up moving the assignment work onto a queue and rewriting the slowest part in Go, and it's been quiet since. I haven't used Kafka in production, we were on RabbitMQ, but I know what I'd be getting into.
+
+I'm in Lisbon, so your mornings work well for me. My CV is attached. Do you have time for a call this week?"`;
+
+/**
  * Several applications in one request: the CV is read once for all of them, and seeing the postings
  * side by side is what keeps the emails from sounding like one template.
  */
@@ -402,19 +427,19 @@ export function applicationsPrompt(
       who(settings),
       details.length ? `Contact details:\n${details.join("\n")}` : "",
       ...cvs.map(({ lang, text }) => `CV (${lang}):\n${text.slice(0, 9000)}`),
+      APPLICATION_VOICE,
       [
-        "For every posting, first list what it asks for and the line of the CV that answers each. What you write is built from the strongest two or three of those pairs and nothing else.",
+        "For every posting, first list what it asks for and the line of the CV that answers each. That list is for choosing: build what you write from the strongest one, or two when both matter, and leave the rest to the CV.",
         "How each email reads:",
-        "- Subject: the role as the posting names it, plus the one fact that fits this posting best. If the posting asks for a subject format, use exactly that.",
-        "- 110 to 180 words. The first sentence shows the posting was read: name the problem, product or stack it describes, and what the engineer has done about that same thing. Never 'I am writing to apply', 'I came across', 'I am excited' or 'I hope this finds you well'.",
-        "- Then the matching experience as concrete work: what was built, with what, at what scale or result, exactly as the CV states it. Use the posting's own terms for the technologies when they are true.",
-        "- When an important requirement has no answer in the CV, say in half a sentence what is closest. Do not claim it, and do not list weaknesses.",
+        "- Subject: what a person would type, the role and little else, such as 'Backend Engineer application' or 'Applying for the Backend Engineer role'. No colon followed by skills or results. If the posting asks for a subject format, use exactly that.",
+        "- 70 to 130 words. Start plainly, with the role or with the work that is closest to it. Never 'I am writing to apply', 'I came across' or 'I hope this finds you well'.",
+        "- When an important requirement has no answer in the CV, say in passing what is closest ('I mostly work in Go'). Do not claim it, do not list weaknesses, do not write that something is missing from the CV, and do not ask whether it is a problem.",
         "- Answer what the posting asks applicants to send (GitHub, portfolio, location, time zone, availability) from the contact details, inside the text. What is not known goes in 'missing', never as a blank or a guess in the text.",
-        "- Close with one line: the CV is attached, and a concrete next step.",
-        "- Three or four short paragraphs with a blank line between them, so it reads easily on a phone. The greeting and the closing line each stand alone.",
-        "- Plain text. No markdown, no bullets unless the posting asks questions to be answered, no buzzwords. In the posting's language (Portuguese for Brazilian postings).",
+        "- End by saying the CV is attached and asking for or offering one simple thing, in a few plain words.",
+        "- Two to four short paragraphs with a blank line between them, so it reads easily on a phone. The greeting stands alone.",
+        "- Plain text. No markdown, no bullets unless the posting asks questions to be answered. In the posting's language (Portuguese for Brazilian postings).",
         "- No signature and no name at the end; it is added after, with the email, phone and links.",
-        "- Facts come only from the CV, the profile and the contact details. Never invent, round up or merge numbers.",
+        "- Facts come only from the CV, the profile and the contact details. Saying them in plainer words must not change them: never invent, round up or merge numbers, or claim more than the CV does.",
         "- Never agree to terms for the engineer: contract type (PJ, CLT, contractor), pay, start date or hours. Unless the CV or the details say so, they go in 'missing'.",
         "- No two emails may share a sentence, an opening or an order of arguments. If two could be swapped, rewrite both.",
       ].join("\n"),
@@ -422,9 +447,9 @@ export function applicationsPrompt(
         "How each LinkedIn message reads:",
         "- To the person who posted, by first name when it is a person. With no name given, greet the hiring team.",
         "- 60 to 110 words in two or three short paragraphs, like one professional writing to another. No subject, no signature, no phone number, no markdown.",
-        "- First what role it is about and the one thing the engineer has done that fits it best; then one or two more facts that answer the posting; then one easy question or next step, such as sending the CV. Do not say the CV is attached: a message has none.",
+        "- First what role it is about and the one thing the engineer has done that fits it best, told in a sentence or two; then whatever the posting asks to know; then one easy question or next step, such as sending the CV. Do not say the CV is attached: a message has none.",
         "- When the posting says how to apply (a word to comment, details to send, a link to ask for), do that or refer to it.",
-        "- The same rules on facts, invention, terms and buzzwords as the emails. When both are written for a posting, the message is not a shortened copy of the email.",
+        "- The same rules on facts, invention and terms as the emails. When both are written for a posting, the message is not a shortened copy of the email.",
         "- The connection note says the role and the best fact in one or two sentences, at most 190 characters, complete on its own.",
       ].join("\n"),
       openings.length

@@ -472,7 +472,7 @@ const REMIND = 12 * HOUR;
 /** Your own LinkedIn pages, for the SSI estimate. */
 const SSI_EVERY = 7 * DAY;
 /** Answers of yours kept for later forms. The oldest go first. */
-const MOST_ANSWERS = 80;
+export const MOST_ANSWERS = 80;
 /** Strider jobs that can still be filled in. */
 const FILLING = new Set<Job["status"]>(["new", "drafted", "failed"]);
 
@@ -482,7 +482,7 @@ const deadlineText = (deadline: number | null) =>
     : `answer by ${new Date(deadline).toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZoneName: "short" })}`;
 
 /** A text over the limit ends at its last whole sentence, or is left as it is for you to cut. */
-function fitText(text: string, max: number): string {
+export function fitText(text: string, max: number): string {
   if (text.length <= max) return text;
   const cut = text.slice(0, max).match(/^[\s\S]*[.!?](?=\s|$)/)?.[0];
   return cut && cut.length > max / 2 ? cut : text;

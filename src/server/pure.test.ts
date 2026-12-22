@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { fillPrompt, formPrompt } from "./prompts.ts";
+import { DEFAULT_SETTINGS } from "./store.ts";
 import { booleanProblem, linkedinQuery } from "../core/boolean.ts";
 import { mime } from "./google.ts";
 import { extractEmails, htmlToText } from "./jobs.ts";
@@ -128,4 +130,28 @@ describe("LinkedIn Boolean search", () => {
     expect(booleanProblem("+senior")).toContain("not supported");
     expect(booleanProblem('"rock and roll" AND music')).toBeNull();
   });
+});
+
+test("what you said about race, health or identity numbers stays out of both form prompts", () => {
+  const settings = {
+    ...DEFAULT_SETTINGS,
+    strider: {
+      ...DEFAULT_SETTINGS.strider,
+      answers: [
+        { question: "Gender", value: "SECRET-1" },
+        { question: "CPF", value: "SECRET-2" },
+        { question: "Notice period?", value: "30 days" },
+      ],
+    },
+  };
+  const job = { title: "Engineer", company: "Acme" };
+  const form = { questions: [], answers: [], experiences: [] };
+  const prompts = [
+    fillPrompt(settings, [], job, "", []),
+    formPrompt(settings, [], job as never, "", form as never, new Set()),
+  ];
+  for (const { system, prompt } of prompts) {
+    expect(system + prompt).toContain("30 days");
+    expect(system + prompt).not.toContain("SECRET");
+  }
 });

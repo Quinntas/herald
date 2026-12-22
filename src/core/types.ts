@@ -162,6 +162,8 @@ export type JobSource =
   | "arbeitnow"
   /** Y Combinator's job lists and directory: startups, with team size and equity. */
   | "yc"
+  /** A form you gave Herald the address of. */
+  | "added"
   /** Invitations to you on app.onstrider.com, each with a form to fill in before a deadline. */
   | "strider";
 
@@ -250,6 +252,85 @@ export interface StriderForm {
   note: string | null;
   /** When the reminder about the deadline went out. */
   remindedAt: number | null;
+}
+
+export type FillType =
+  | "text"
+  | "long"
+  | "email"
+  | "tel"
+  | "url"
+  | "number"
+  | "date"
+  /** One of the options: a list, radio buttons, or two buttons. */
+  | "choice"
+  /** Any number of the options. */
+  | "many"
+  /** One box to tick: "yes" or "no". */
+  | "check"
+  /** The id of one of your CVs. */
+  | "file"
+  /** Typed by you in the window, never through Herald. */
+  | "password";
+
+export type FillValue = string | string[] | null;
+
+/** One question of an application form on any website. */
+export interface FillField {
+  key: string;
+  label: string;
+  hint: string;
+  type: FillType;
+  required: boolean;
+  /** Empty for a list that only shows its options once you type. */
+  options: string[];
+  limit: number | null;
+  value: FillValue;
+  /** Who answered. "page": it was already on the page. */
+  from: "profile" | "cv" | "saved" | "page" | "you" | null;
+  basis: string;
+  /** Not something to be answered for you: consent, race, health, identity numbers. */
+  personal: boolean;
+  /** Whether the page holds the answer now. Null: not typed in yet. */
+  filled: boolean | null;
+  problem: string | null;
+}
+
+export interface FillButton {
+  key: string;
+  label: string;
+  kind: "submit" | "next" | "open" | "other";
+}
+
+/**
+ * An application form open in a window of Herald's Firefox. It waits for you before every step:
+ * typing the answers in, going to the next page, and sending.
+ */
+export interface FillSession {
+  id: string;
+  /** Goes up each time the page is read. An approval counts for the step you were looking at. */
+  step: number;
+  jobId: string | null;
+  address: string;
+  title: string;
+  company: string;
+  /** "answers": check them, then have them typed in. "next": choose the button to press. */
+  phase: "working" | "answers" | "next";
+  /** What it is doing, while working. */
+  doing: string;
+  fields: FillField[];
+  buttons: FillButton[];
+  /** What the page says after a press: a confirmation, or what is wrong. */
+  says: { text: string; good: boolean } | null;
+  /** Something only you can do in the window, such as a captcha. */
+  yours: string | null;
+  error: string | null;
+  /** The window is gone. */
+  closed: boolean;
+  /** The buttons pressed so far, in order. */
+  pressed: string[];
+  /** Goes up with each new picture of the page. 0: none yet. */
+  picture: number;
 }
 
 /** Something you answered yourself on a form, given to Claude the next time it is asked. */
@@ -519,7 +600,7 @@ export interface Settings {
     small: boolean;
     /** Update applied jobs from your Gmail. */
     readMail: boolean;
-    sources: Record<JobSource, boolean>;
+    sources: Record<Exclude<JobSource, "added">, boolean>;
   };
   strider: {
     everyHours: number;
@@ -591,6 +672,8 @@ export interface Snapshot {
   tasks: Record<TaskName, TaskState>;
   connections: Connections;
   ssi: SsiState;
+  /** The form being filled in, if one is open. */
+  filling: FillSession | null;
 }
 
 export const TOPIC_LABEL: Record<PostTopic, string> = {
@@ -656,5 +739,6 @@ export const SOURCE_LABEL: Record<JobSource, string> = {
   getonbrd: "Get on Board",
   arbeitnow: "Arbeitnow",
   yc: "YC startups",
+  added: "Added by you",
   strider: "Strider",
 };

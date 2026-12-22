@@ -4,6 +4,7 @@ import type {
   Connections,
   Engagement,
   EngageSettings,
+  FillSession,
   Job,
   Post,
   Run,
@@ -201,6 +202,7 @@ export class Store {
   connections: () => Promise<Connections> = async () => {
     throw new Error("connections not wired");
   };
+  filling: () => FillSession | null = () => null;
   tasks: () => Record<TaskName, TaskState> = () =>
     Object.fromEntries(TASKS.map((task) => [task, IDLE])) as Record<TaskName, TaskState>;
 
@@ -523,6 +525,7 @@ export class Store {
       tasks: this.tasks(),
       connections,
       ssi,
+      filling: this.filling(),
     };
   }
 

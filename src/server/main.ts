@@ -9,6 +9,7 @@ import { Auth } from "./auth.ts";
 import { Browsers, CAN_SHOW } from "./browser.ts";
 import { contactIn, CV_DIR, cvText, signatureFor } from "./cv.ts";
 import { DATA_DIR, openDb } from "./db/client.ts";
+import { Filler } from "./filler.ts";
 import { firefoxLinkedInSession, firefoxStriderSession } from "./firefox.ts";
 import { Google } from "./google.ts";
 import { LinkedIn } from "./linkedin.ts";
@@ -60,7 +61,10 @@ browsers.onChange = () => {
   void tasks.plan().catch(() => store.changed());
 };
 
+const filler = new Filler({ store, llm, tasks, open: () => browsers.openForms() });
+
 store.tasks = () => tasks.states;
+store.filling = () => filler.state;
 
 // Reading Firefox's cookie database copies a file, so the answer is kept for a few minutes.
 let firefoxCheck = { at: 0, linkedin: false, strider: false };
@@ -320,6 +324,7 @@ const handle = createApp({
   store,
   auth,
   tasks,
+  filler,
   linkedin,
   google,
   browsers,
@@ -358,6 +363,7 @@ void tasks.checkLinkedInExpiry().catch(() => {});
 
 const shutdown = async () => {
   tasks.stop();
+  await filler.close();
   await browsers.close();
   process.exit(0);
 };

@@ -1,7 +1,7 @@
 import { FileText, Plus, Search, Trash2, Upload } from "lucide-react";
 import { useRef, useState } from "react";
 import { booleanProblem } from "@core/boolean.ts";
-import { SOURCE_LABEL, type Cv, type JobSource, type Snapshot } from "@core/types.ts";
+import { SOURCE_LABEL, type Cv, type Snapshot } from "@core/types.ts";
 import { act, api, report, useSnapshot } from "../lib/data.ts";
 import { combined } from "../lib/hooks.ts";
 import { href, Link } from "../lib/router.tsx";
@@ -145,7 +145,7 @@ export function JobSettings() {
 
       <Section title="Where to look" state={jobs.state}>
         <div className="grid gap-x-8 sm:grid-cols-2">
-          {(Object.keys(SOURCE_LABEL) as JobSource[]).map((source) => (
+          {(Object.keys(value.sources) as (keyof typeof value.sources)[]).map((source) => (
             <div key={source} className="flex h-11 items-center justify-between gap-3 border-b">
               <span className="text-13">{SOURCE_LABEL[source]}</span>
               <Switch

@@ -156,6 +156,15 @@ export function JobSettings() {
             </div>
           ))}
         </div>
+        {value.sources.yc && !snapshot.connections.yc.signedIn && (
+          <p className="mt-3 text-2xs text-faint">
+            YC startups reads a few companies a day.{" "}
+            <Link to="/settings#connections" className="text-accent-ink hover:underline">
+              Sign in to Y Combinator
+            </Link>{" "}
+            and each scan reads every open engineering job there.
+          </p>
+        )}
       </Section>
 
       <Section

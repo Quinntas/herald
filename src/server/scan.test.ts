@@ -160,7 +160,7 @@ function scanner(ask: (prompt: string) => unknown, more: object = {}) {
     store,
     appUrl: "http://localhost:4620",
     scanDir: join(folder, "scan"),
-    browsers: { signedIn: false, strider: { signedIn: false }, checkSession: async () => false },
+    browsers: { signedIn: false, strider: { signedIn: false }, yc: { signedIn: false }, checkSession: async () => false }, // prettier-ignore
     google: { session: async () => null, canRead: async () => false },
     llm: {
       mode: "cli",

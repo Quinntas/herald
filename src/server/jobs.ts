@@ -471,6 +471,42 @@ export function ageOf(text: string | null | undefined): number | null {
   return (Number(count) || 1) * each[unit.toLowerCase() as keyof typeof each] * DAY_MS;
 }
 
+const COUNTRY = new Intl.DisplayNames(["en"], { type: "region" });
+
+/** "Warsaw, Masovian Voivodeship, PL" with the country in full. "Seattle, WA" is a state. */
+function withCountry(place: string): string {
+  const parts = place.trim().split(/,\s*/);
+  const code = parts.at(-1) ?? "";
+  if (parts.length === 2 || !/^[A-Z]{2}$/.test(code)) return place.trim();
+  return [...parts.slice(0, -1), COUNTRY.of(code) ?? code].join(", ");
+}
+
+/**
+ * Where a YC job can be done. YC writes "San Francisco, CA, US / Remote" when it is remote for
+ * anyone and "San Francisco, CA, US / Remote (US)" when it is only inside the US, so in the first
+ * one the offices say nothing about where you have to live.
+ */
+export function ycPlace(text: string): { location: string; offices: string; remote: boolean } {
+  const places = [
+    ...new Set(
+      text.split(" / ").map((place) => {
+        const inside = place.match(/^\s*Remote \((.*)\)\s*$/)?.[1];
+        return inside
+          ? `Remote (${inside.split(";").map(withCountry).join("; ")})`
+          : withCountry(place);
+      }),
+    ),
+  ];
+  const remote = places.some((place) => place.startsWith("Remote"));
+  return places.includes("Remote")
+    ? {
+        location: "Remote",
+        offices: places.filter((place) => !place.startsWith("Remote")).join(" / "),
+        remote,
+      }
+    : { location: places.join(" / "), offices: "", remote };
+}
+
 /** The data a YC page is built from. */
 async function ycPage<T>(path: string): Promise<T> {
   const html = await get(`${YC}${path}`);
@@ -534,6 +570,7 @@ export async function yc(
     .map((job): { job: YcJob; found: Found; age: number } => {
       // YC keeps openings up for years; what counts is when the company last worked on it.
       const age = Math.min(ageOf(job.lastActive) ?? Infinity, ageOf(job.createdAt) ?? Infinity);
+      const { location, remote } = ycPlace(job.location);
       return {
         job,
         age,
@@ -542,8 +579,8 @@ export async function yc(
           externalId: String(job.id),
           title: job.title,
           company: job.companyName,
-          location: job.location,
-          remote: /remote/i.test(job.location),
+          location,
+          remote,
           url: new URL(job.url, YC).href,
           description: "",
           postedAt: Number.isFinite(age) ? Date.now() - age : null,
@@ -571,11 +608,16 @@ export async function yc(
     if (!props) return null;
     const { job, company } = props;
     const equity = job.equityRange?.trim() || null;
+    const { offices } = ycPlace(job.location);
     return {
       ...found,
       description: [
         `${job.companyName} (YC ${job.companyBatchName ?? ""}). ${company.long_description || company.one_liner || ""}`.trim(),
-        [job.salaryRange && `Salary: ${job.salaryRange}`, equity && `Equity: ${equity}`]
+        [
+          job.salaryRange && `Salary: ${job.salaryRange}`,
+          equity && `Equity: ${equity}`,
+          offices && `Offices: ${offices}`,
+        ]
           .filter(Boolean)
           .join("\n"),
         job.description ?? "",

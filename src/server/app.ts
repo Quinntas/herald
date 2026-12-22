@@ -112,7 +112,9 @@ const engageSchema = z.object({
   follow: z.array(z.string().trim().min(1).max(400)).max(80),
 });
 
-const site = z.enum(["linkedin", "strider"]).default("linkedin");
+const site = z.enum(["linkedin", "strider", "yc"]).default("linkedin");
+/** The ones whose session can come over from your everyday Firefox. */
+const reusable = z.enum(["linkedin", "strider"]).default("linkedin");
 const formAnswer = z.object({
   value: z.union([text(4000), z.number()]).nullable(),
   experiences: z.array(z.union([text(200).min(1), z.number()])).max(60),
@@ -893,7 +895,7 @@ export function createApp(options: AppOptions) {
         browsers.startSignIn((await body(request, z.object({ site }))).site);
         return ok();
       case "POST /api/browser/firefox":
-        await browsers.useFirefoxSession((await body(request, z.object({ site }))).site);
+        await browsers.useFirefoxSession((await body(request, z.object({ site: reusable }))).site);
         return ok();
       case "POST /api/browser/session": {
         const input = await body(request, z.object({ liAt: z.string().trim().min(20).max(2000) }));

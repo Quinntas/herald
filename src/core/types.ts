@@ -697,6 +697,12 @@ export interface Connections {
     open: boolean;
     firefoxSession: boolean;
   };
+  /** Work at a Startup, Y Combinator's job site, in the same Firefox. */
+  yc: {
+    signedIn: boolean;
+    checkedAt: number | null;
+    open: boolean;
+  };
   t3: {
     found: boolean;
     path: string;

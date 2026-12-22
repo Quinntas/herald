@@ -5,6 +5,7 @@ import type {
   Card,
   Engagement,
   EngageKind,
+  FormAnswer,
   Job,
   Post,
   PostImage,
@@ -15,11 +16,22 @@ import type {
   Progress,
   Run,
   Settings,
+  StriderForm,
   Target,
   TaskName,
   TaskState,
 } from "../core/types.ts";
 import { pageName } from "../core/follow.ts";
+import {
+  answered,
+  answerProblems,
+  carryAnswers,
+  EMPTY_ANSWER,
+  formProblem,
+  questionKey,
+  sameQuestions,
+  TEXT_LIMIT,
+} from "../core/form.ts";
 import { NOTE_MAX, STYLES } from "../core/types.ts";
 import { collectActivity } from "./activity.ts";
 import { BrowserError, type Browsers, type Reader } from "./browser.ts";
@@ -51,6 +63,8 @@ import {
   applicationsSchema,
   commentForPrompt,
   commentSchema,
+  formPrompt,
+  formSchema,
   hiringPostsPrompt,
   hiringPostsSchema,
   hiringReadPrompt,
@@ -69,6 +83,17 @@ import {
   type PostDraft,
 } from "./prompts.ts";
 import { TASKS, type Store } from "./store.ts";
+import {
+  invitationUrl,
+  listInvitations,
+  readInvitation,
+  readProfile,
+  StriderChanged,
+  StriderSignedOut,
+  submitForm,
+  type Invitation,
+  type StriderProfile,
+} from "./strider.ts";
 
 /** Postings and hiring posts Claude reads per scan. The rest wait for the next one. */
 const MOST_SCORED = 240;
@@ -249,7 +274,8 @@ async function kept<T>(checkpoint: Checkpoint, part: string, work: () => Promise
 /** What decides the results of a scan. With any of it changed, half a scan is of no use. */
 const scanKey = ({ jobs }: Settings) =>
   JSON.stringify([
-    jobs.sources,
+    // Strider has a task of its own.
+    { ...jobs.sources, strider: undefined },
     jobs.queries,
     jobs.searches,
     jobs.postSearches,
@@ -258,6 +284,25 @@ const scanKey = ({ jobs }: Settings) =>
     jobs.maxAgeWeeks,
     jobs.exclude,
   ]);
+
+/** How long before a deadline Herald says it once more. */
+const REMIND = 12 * HOUR;
+/** Answers of yours kept for later forms. The oldest go first. */
+const MOST_ANSWERS = 80;
+/** Strider jobs that can still be filled in. */
+const FILLING = new Set<Job["status"]>(["new", "drafted", "failed"]);
+
+const deadlineText = (deadline: number | null) =>
+  deadline === null
+    ? "no deadline"
+    : `answer by ${new Date(deadline).toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZoneName: "short" })}`;
+
+/** A text over the limit ends at its last whole sentence, or is left as it is for you to cut. */
+function fitText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max).match(/^[\s\S]*[.!?](?=\s|$)/)?.[0];
+  return cut && cut.length > max / 2 ? cut : text;
+}
 
 const COMMENT_KIND: Partial<Record<TaskName, EngageKind>> = {
   "comment-post": "post",
@@ -315,6 +360,9 @@ export class Tasks {
           : null;
       }
     }
+    // Cut short while going out. You approved them, and Strider is asked first whether it has them.
+    for (const job of await this.deps.store.jobsWith("sending"))
+      if (job.strider) await this.deps.store.saveJob({ ...job, status: "scheduled" });
     await this.plan();
     this.timer = setInterval(() => void this.tick(), 30_000);
     setTimeout(() => void this.tick(), 5_000);
@@ -341,6 +389,11 @@ export class Tasks {
       (this.state.jobs.last ?? now - cadence.jobsHours * HOUR + 2 * 60_000) +
       cadence.jobsHours * HOUR;
     if (this.unfinished) this.state.jobs.next = now;
+    const everyStrider = settings.strider.everyHours * HOUR;
+    this.state.strider.next =
+      settings.jobs.sources.strider && this.deps.browsers.strider.signedIn
+        ? (this.state.strider.last ?? now - everyStrider + 60_000) + everyStrider
+        : null;
     this.state.activity.next = (this.state.activity.last ?? now - 6 * HOUR + 30_000) + 6 * HOUR;
     for (const name of TASKS) {
       const retry = this.retryAt[name];
@@ -421,7 +474,9 @@ export class Tasks {
             ? await this.scanJobs(report)
             : name === "applications"
               ? await this.draftApplications(report)
-              : await this.refreshActivity(undefined, report);
+              : name === "strider"
+                ? await this.checkStrider(report)
+                : await this.refreshActivity(undefined, report);
       delete this.retryAt[name];
       Object.assign(task, { ok: true, message, last: Date.now() });
       Object.assign(run, { ok: true, message });
@@ -1663,7 +1718,7 @@ export class Tasks {
 
   /** What a scan has found since it first started, restarts included. */
   private async scanTally(since: number) {
-    const found = (await this.allJobs()).filter((job) => job.foundAt >= since);
+    const found = (await this.allJobs()).filter((job) => job.foundAt >= since && !job.strider);
     return {
       matched: found.filter((job) => (job.score ?? 0) >= 35).length,
       posts: found.filter((job) => job.source === "linkedin-posts").length,
@@ -1873,7 +1928,9 @@ export class Tasks {
     if (found.job.status === "sent" && status !== "applied")
       throw new TaskError("That application was already sent");
     // One brought back with something written goes on as a draft, or the next batch would rewrite it.
-    const written = Boolean(found.job.email || found.job.message);
+    const written = Boolean(
+      found.job.email || found.job.message || found.job.strider?.answers.some(answered),
+    );
     return this.deps.store.saveJob({
       ...found.job,
       status: status === "new" && written ? "drafted" : status,
@@ -1891,6 +1948,427 @@ export class Tasks {
       throw new TaskError("The recipient is not a valid email");
     await this.deps.store.saveJob({ ...found.job, status: "scheduled", error: null });
     void this.sendDue();
+  }
+
+  // ———————————————————————————————————————— Strider
+
+  /**
+   * Reads your invitations and brings Herald's copies up to date: new ones come in and get a draft,
+   * ones you answered or that closed leave the list. It only reads; sending is submitStrider.
+   */
+  async checkStrider(report: Report): Promise<string> {
+    const { store, browsers, llm } = this.deps;
+    report(3, "Opening Strider");
+    const before = (await this.allJobs()).filter((job) => job.strider);
+    const wasSignedIn = browsers.strider.signedIn === true;
+    const { profile, found } = await browsers
+      .askStrider(async (call) => {
+        const profile = await readProfile(call);
+        const list = await listInvitations(call, profile);
+        const known = new Map(before.map((job) => [job.strider?.invitation, job]));
+        // The open ones, and those Herald still shows as open, to learn how they ended.
+        const wanted = list.filter((item) => {
+          const job = known.get(item.id);
+          return job ? FILLING.has(job.status) : item.open;
+        });
+        const found: Invitation[] = [];
+        for (const [index, item] of wanted.entries()) {
+          report(10 + (30 * index) / wanted.length, `Reading invitation ${index + 1}`);
+          found.push(await readInvitation(call, profile, item.id));
+        }
+        return { profile, found };
+      })
+      .catch(async (error: unknown) => {
+        // Said once: from here on it counts as signed out, and is not checked until you sign in.
+        if (error instanceof StriderSignedOut && wasSignedIn)
+          await this.notify(
+            await store.settings(),
+            "Sign in to Strider again",
+            `Herald cannot see your Strider invitations until you do: ${this.deps.appUrl}/settings#connections`,
+          );
+        throw error;
+      });
+
+    const settings = await store.settings();
+    const toDraft: string[] = [];
+    const fresh = new Set<string>();
+    for (const invitation of found) {
+      const id = `strider:${invitation.id}`;
+      // Read again: you may have changed or approved it while Strider was answering.
+      const job = (await store.job(id))?.job;
+      if (job && !FILLING.has(job.status)) continue;
+      const next = this.fromInvitation(invitation, profile, job);
+      if (!next) continue;
+      await store.saveJob(next, invitation.description);
+      if (!job) fresh.add(id);
+      const undrafted = !job || job.status === "new";
+      const asksMore = Boolean(
+        job?.strider && !sameQuestions(job.strider.questions, invitation.questions),
+      );
+      if (FILLING.has(next.status) && (undrafted || asksMore)) toDraft.push(id);
+    }
+
+    // Gone from Strider's list with its deadline behind it: nothing left to do here.
+    for (const { id } of before) {
+      const job = (await store.job(id))?.job;
+      const deadline = job?.strider?.deadline;
+      if (job && FILLING.has(job.status) && deadline && deadline <= Date.now())
+        await store.saveJob(this.closed(job));
+    }
+
+    let failure = "";
+    for (const [index, id] of toDraft.entries()) {
+      if (llm.mode === "none") break;
+      const share = (count: number) => 40 + (58 * count) / toDraft.length;
+      await during(
+        report,
+        [share(index), share(index + 1)],
+        `Filling in form ${index + 1} of ${toDraft.length}`,
+        45_000,
+        this.fillForm(id, settings),
+      ).catch((error: unknown) => {
+        // It stays in the list with its questions, and is drafted at the next check.
+        failure = errorText(error);
+        console.error("[herald] Strider draft failed", failure);
+      });
+    }
+
+    await this.tellAboutStrider(settings, fresh);
+    const ended = found.filter((item) => !item.open).length;
+    return `${fresh.size ? `${fresh.size} new ${fresh.size === 1 ? "invitation" : "invitations"}` : "No new invitations"}${ended ? `, ${ended} answered or closed` : ""}.${failure ? ` Not every form was drafted: ${failure}` : ""}`;
+  }
+
+  /** Herald's copy of an invitation as it is now, with the answers so far. Null: not worth keeping. */
+  private fromInvitation(
+    invitation: Invitation,
+    profile: StriderProfile,
+    job: Job | undefined,
+  ): Job | null {
+    const now = Date.now();
+    if (!job && !invitation.open) return null;
+    const { questions } = invitation;
+    const old = job?.strider;
+    const moved = Boolean(old && !sameQuestions(old.questions, questions));
+    const form: StriderForm = {
+      invitation: invitation.id,
+      deadline: invitation.deadline,
+      questions,
+      answers: old ? carryAnswers(old, questions) : questions.map(() => EMPTY_ANSWER),
+      experiences: profile.experiences,
+      blocked: invitation.blocked,
+      note: invitation.note,
+      remindedAt: old?.remindedAt ?? null,
+    };
+    const base: Job = {
+      ...(job ??
+        toJob({
+          source: "strider",
+          externalId: invitation.id,
+          title: invitation.title,
+          company: invitation.company || "Company on Strider",
+          location: "",
+          remote: true,
+          url: invitationUrl(invitation.id),
+          description: invitation.description,
+          postedAt: invitation.createdAt,
+          salary: null,
+        })),
+      // An address in the text is not a way to apply here.
+      emails: [],
+      strider: form,
+    };
+    if (invitation.submitted)
+      return { ...base, status: "applied", sentAt: base.sentAt ?? now, error: null };
+    const over = !invitation.open || (form.deadline !== null && form.deadline <= now);
+    if (over) return this.closed(base);
+    return moved && base.status === "failed" ? { ...base, status: "drafted" } : base;
+  }
+
+  /** Kept under Hidden, so you can see what became of it. */
+  private closed(job: Job): Job {
+    return {
+      ...job,
+      status: "dismissed",
+      hiddenAt: Date.now(),
+      error: null,
+      strider: job.strider && {
+        ...job.strider,
+        blocked: "This invitation closed before it was answered.",
+      },
+    };
+  }
+
+  /** Claude answers what you have not answered yourself. */
+  private async fillForm(id: string, settings: Settings) {
+    const { store, llm } = this.deps;
+    const start = await store.job(id);
+    if (!start?.job.strider) throw new TaskError("That invitation no longer exists");
+    const { questions, answers, experiences } = start.job.strider;
+    const open = new Set(
+      questions.flatMap((_, index) => (answers[index]?.from === "you" ? [] : [index])),
+    );
+    const cvs = (
+      await Promise.all(settings.cvs.map(async (cv) => ({ lang: cv.lang, text: await cvText(cv) })))
+    ).filter((cv) => cv.text);
+    const draft = await llm.ask({
+      ...formPrompt(settings, cvs, start.job, start.description, { questions, experiences }, open),
+      schema: formSchema,
+      model: settings.llm.model,
+      effort: settings.llm.effort,
+      label: "Strider form",
+    });
+    // Claude takes a while. What you wrote meanwhile wins, and a form that moved on is left alone.
+    const job = (await store.job(id))?.job;
+    if (!job?.strider || !FILLING.has(job.status)) return;
+    if (!sameQuestions(job.strider.questions, questions)) return;
+    const byNumber = new Map(draft.answers.map((answer) => [answer.number - 1, answer]));
+    const filled = questions.map((question, index): FormAnswer => {
+      const current = job.strider?.answers[index] ?? EMPTY_ANSWER;
+      if (current.from === "you") return current;
+      const answer = byNumber.get(index);
+      if (!answer) return EMPTY_ANSWER;
+      const why = clip(answer.why.trim(), 400);
+      const text = answer.value.trim();
+      const limit = TEXT_LIMIT[question.type];
+      const value =
+        !answer.known || !answer.source.trim() || !text
+          ? null
+          : question.type === "boolean"
+            ? /^(yes|no)$/i.test(text)
+              ? text.toLowerCase()
+              : null
+            : question.type === "numeric"
+              ? /^\d+(\.\d+)?$/.test(text)
+                ? Number(text)
+                : null
+              : fitText(text, limit ?? text.length);
+      if (value === null) return { ...EMPTY_ANSWER, basis: why };
+      const before = /answered before/i.test(answer.source);
+      return {
+        value,
+        experiences: question.needsExperience
+          ? [...new Set(answer.experiences)].flatMap((number) => experiences[number - 1]?.id ?? [])
+          : [],
+        from: before ? "saved" : "cv",
+        basis: why,
+      };
+    });
+    const next: Job = {
+      ...job,
+      score: Math.max(0, Math.min(100, Math.round(draft.score))),
+      fit: clip(draft.fit, 200),
+      status: "drafted",
+      error: null,
+      strider: { ...job.strider, answers: filled },
+    };
+    await store.saveJob({ ...next, flags: this.formFlags(next, settings) });
+  }
+
+  private formFlags(job: Job, { profile: { contact } }: Settings): PrivacyFlag[] {
+    const texts = (job.strider?.answers ?? []).map(({ value }) => value);
+    return scanText(
+      texts.filter((value) => typeof value === "string").join("\n"),
+      [],
+      [contact.email, contact.phone, ...contact.links],
+    );
+  }
+
+  /** One email for what is new, and one more for each form whose deadline is close. */
+  private async tellAboutStrider(settings: Settings, fresh: Set<string>) {
+    const { store, appUrl } = this.deps;
+    const now = Date.now();
+    const waiting = (await store.jobsWith("new", "drafted", "failed")).filter((job) => job.strider);
+    const line = (job: Job) => {
+      const form = job.strider as StriderForm;
+      const left = answerProblems(form).filter(Boolean).length;
+      return `${job.title}, ${job.company}: ${deadlineText(form.deadline)}. ${
+        form.blocked ??
+        (left
+          ? `${left} ${left === 1 ? "question needs" : "questions need"} you.`
+          : "Ready to approve.")
+      }\n${appUrl}/jobs?id=${encodeURIComponent(job.id)}`;
+    };
+    const soon = waiting.filter(
+      ({ id, strider }) =>
+        !fresh.has(id) &&
+        strider?.deadline &&
+        !strider.remindedAt &&
+        strider.deadline - now < REMIND,
+    );
+    const arrived = waiting.filter((job) => fresh.has(job.id));
+    for (const job of [...soon, ...arrived]) {
+      // A new one with little time left was just announced with its deadline.
+      if (!job.strider?.deadline || job.strider.deadline - now >= REMIND) continue;
+      await store.saveJob({ ...job, strider: { ...job.strider, remindedAt: now } });
+    }
+    if (arrived.length)
+      await this.notify(
+        settings,
+        arrived.length === 1
+          ? `Strider invitation, ${deadlineText(arrived[0]?.strider?.deadline ?? null)}`
+          : `${arrived.length} Strider invitations`,
+        `${arrived.map(line).join("\n\n")}\n\nNothing is sent until you approve it.`,
+      );
+    if (soon.length)
+      await this.notify(
+        settings,
+        `Strider deadline soon: ${soon.map((job) => job.title).join(", ")}`,
+        `Still waiting for you:\n\n${soon.map(line).join("\n\n")}`,
+      );
+  }
+
+  private async mustForm(id: string): Promise<{ job: Job; form: StriderForm }> {
+    const job = (await this.deps.store.job(id))?.job;
+    if (!job?.strider) throw new TaskError("That invitation no longer exists");
+    if (!FILLING.has(job.status))
+      throw new TaskError(
+        job.status === "dismissed"
+          ? "Bring this one back first"
+          : "This application already went out",
+      );
+    return { job, form: job.strider };
+  }
+
+  /** Writes the answers again, except the ones you gave yourself. */
+  async draftStrider(id: string) {
+    await this.mustForm(id);
+    await this.fillForm(id, await this.deps.store.settings());
+  }
+
+  /**
+   * Your edits, only the answers you touched, so typing in one never undoes what Claude is writing
+   * in another. An answer you changed counts as yours from then on.
+   */
+  async updateStrider(
+    id: string,
+    changes: ({ index: number; question: string } & Pick<FormAnswer, "value" | "experiences">)[],
+  ) {
+    const { job, form } = await this.mustForm(id);
+    if (changes.some(({ index, question }) => form.questions[index]?.title !== question))
+      throw new TaskError("The questions changed. Look at them again");
+    const answers = form.questions.map((_, index) => form.answers[index] ?? EMPTY_ANSWER);
+    for (const { index, value, experiences } of changes) {
+      const old = answers[index] ?? EMPTY_ANSWER;
+      const clean = typeof value === "string" && !value.trim() ? null : value;
+      answers[index] =
+        clean === old.value
+          ? { ...old, experiences }
+          : { value: clean, experiences, from: clean === null ? null : "you", basis: "" };
+    }
+    const next: Job = {
+      ...job,
+      status: answers.some(answered) ? "drafted" : job.status,
+      error: null,
+      strider: { ...form, answers },
+    };
+    return this.deps.store.saveJob({
+      ...next,
+      flags: this.formFlags(next, await this.deps.store.settings()),
+    });
+  }
+
+  /**
+   * You approved the form you were looking at. `seen` is that form: if anything changed since, the
+   * approval does not count, because it was for something else.
+   */
+  async approveStrider(
+    id: string,
+    seen: { questions: string[]; answers: Pick<FormAnswer, "value" | "experiences">[] },
+  ) {
+    const { store } = this.deps;
+    const { job, form } = await this.mustForm(id);
+    const plain = (questions: string[], answers: Pick<FormAnswer, "value" | "experiences">[]) =>
+      JSON.stringify([
+        questions,
+        answers.map(({ value, experiences }) => [answered({ value }) ? value : null, experiences]),
+      ]);
+    if (
+      plain(seen.questions, seen.answers) !==
+      plain(
+        form.questions.map((question) => question.title),
+        form.answers,
+      )
+    )
+      throw new TaskError("This form changed while you were looking at it. Check it again");
+    const problem = formProblem(form, Date.now());
+    if (problem) throw new TaskError(problem);
+
+    const settings = await store.settings();
+    const yours = form.questions.flatMap((question, index) => {
+      const answer = form.answers[index];
+      return answer?.from === "you" && answer.value !== null
+        ? [{ question: question.title, value: answer.value }]
+        : [];
+    });
+    if (yours.length) {
+      const again = new Set(yours.map((item) => questionKey(item.question)));
+      const answers = [
+        ...settings.strider.answers.filter((item) => !again.has(questionKey(item.question))),
+        ...yours,
+      ].slice(-MOST_ANSWERS);
+      await store.saveSettings({ ...settings, strider: { ...settings.strider, answers } });
+    }
+    await store.saveJob({ ...job, status: "scheduled", error: null });
+    void this.sendDue();
+  }
+
+  /** Sends one approved form. Anything unexpected stops it and comes back to you with the reason. */
+  private async submitStrider(id: string) {
+    const { store, browsers } = this.deps;
+    // Read now: you may have hidden it while the one before was going out.
+    const job = (await store.job(id))?.job;
+    if (!job?.strider || job.status !== "scheduled") return;
+    const form = job.strider;
+    const startedAt = Date.now();
+    await store.saveJob({ ...job, status: "sending" });
+    const log = (ok: boolean, message: string) =>
+      this.log({
+        id: crypto.randomUUID(),
+        task: "publish",
+        startedAt,
+        finishedAt: Date.now(),
+        ok,
+        message,
+      });
+    try {
+      // The same check as at approval: the deadline may have passed since.
+      const problem = formProblem(form, startedAt);
+      if (problem) throw new TaskError(problem);
+      const result = await browsers.askStrider((call) => submitForm(call, form));
+      await store.saveJob({ ...job, status: "sent", sentAt: Date.now(), error: null });
+      await log(
+        true,
+        result === "sent"
+          ? `Applied to ${job.title} on Strider`
+          : `${job.title} was already answered on Strider`,
+      );
+    } catch (error) {
+      const reason =
+        error instanceof StriderSignedOut
+          ? "Sign in to Strider again in Settings, then approve once more"
+          : errorText(error);
+      const changed = error instanceof StriderChanged ? error.invitation : null;
+      await store.saveJob({
+        ...job,
+        status: "failed",
+        error: reason,
+        strider: changed
+          ? {
+              ...form,
+              questions: changed.questions,
+              answers: carryAnswers(form, changed.questions),
+              deadline: changed.deadline,
+              blocked: changed.blocked,
+            }
+          : form,
+      });
+      await log(false, `Strider application for ${job.title} failed: ${reason}`);
+      await this.notify(
+        await store.settings(),
+        `Strider application not sent: ${job.title}`,
+        `${reason}\n\nIt waits for you, ${deadlineText(form.deadline)}: ${this.deps.appUrl}/jobs?id=${encodeURIComponent(id)}`,
+      );
+    }
   }
 
   async jobDescription(id: string) {
@@ -1964,7 +2442,8 @@ export class Tasks {
       const emails = await store.jobsWith("scheduled");
       for (const [index, job] of emails.entries()) {
         if (index) await new Promise((resolve) => setTimeout(resolve, 8_000));
-        await this.sendApplication(job);
+        if (job.strider) await this.submitStrider(job.id);
+        else await this.sendApplication(job);
       }
     } finally {
       this.sending = false;

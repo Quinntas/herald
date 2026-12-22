@@ -11,7 +11,7 @@ import {
   ThumbsUp,
 } from "lucide-react";
 import { useState } from "react";
-import type { DraftStatus, JobStatus, PostImage, PrivacyFlag, Snapshot } from "@core/types.ts";
+import type { DraftStatus, Job, JobStatus, PostImage, PrivacyFlag, Snapshot } from "@core/types.ts";
 import type { SaveState } from "../lib/hooks.ts";
 import { Avatar } from "./bits.tsx";
 import { cx, Pill } from "./kit.tsx";
@@ -47,9 +47,13 @@ const JOB: Record<
   failed: { label: "Failed", tone: "bad" },
 };
 
-export function JobStatusPill({ status }: { status: JobStatus }) {
-  const item = JOB[status];
-  return <Pill tone={item.tone}>{item.label}</Pill>;
+export function JobStatusPill({ job }: { job: Pick<Job, "status" | "strider"> }) {
+  const item = JOB[job.status];
+  return (
+    <Pill tone={item.tone}>
+      {job.status === "sent" && job.strider ? "Applied on Strider" : item.label}
+    </Pill>
+  );
 }
 
 export const mediaUrl = (image: PostImage) => `/media/${image.id}`;

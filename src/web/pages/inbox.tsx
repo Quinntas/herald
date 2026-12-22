@@ -160,6 +160,7 @@ const TASKS: { name: TaskName; to: string }[] = [
   { name: "comment-post", to: "/comments/posts" },
   { name: "comment-article", to: "/comments/articles" },
   { name: "jobs", to: "/jobs" },
+  { name: "strider", to: "/jobs" },
 ];
 
 /**
@@ -325,6 +326,7 @@ export function Inbox() {
       <Setup snapshot={snapshot} />
       {tasks.jobs.running && <TaskProgress name="jobs" />}
       {tasks.applications.running && <TaskProgress name="applications" />}
+      {tasks.strider.running && <TaskProgress name="strider" />}
 
       <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_340px]">
         <div className="min-w-0 space-y-6">
@@ -375,7 +377,16 @@ export function Inbox() {
                     to={href("/jobs", { id: job.id })}
                     label={`Application · ${job.company}`}
                     icon={<Briefcase />}
-                    meta={<JobStatusPill status={job.status} />}
+                    meta={
+                      <>
+                        {job.strider?.deadline && (
+                          <span className="text-2xs text-warn">
+                            closes {when(job.strider.deadline, now)}
+                          </span>
+                        )}
+                        <JobStatusPill job={job} />
+                      </>
+                    }
                   >
                     {job.title}
                   </Waiting>

@@ -33,6 +33,11 @@ describe("how you apply", () => {
     expect(applyWay({ emails: [] })).toBe("site");
   });
 
+  test("a Strider invitation is a form, whatever else it has", () => {
+    const { strider } = job({ strider: {} as Job["strider"] });
+    expect(applyWay({ emails: ["jobs@acme.io"], poster, strider })).toBe("form");
+  });
+
   test("a post goes to its author, unless it sends you to a form", () => {
     for (const how of [
       null,

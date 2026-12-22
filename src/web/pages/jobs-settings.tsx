@@ -173,8 +173,82 @@ export function JobSettings() {
         </div>
       </Section>
 
+      <StriderSettings snapshot={snapshot} />
+
       <Cvs snapshot={snapshot} />
     </div>
+  );
+}
+
+const STRIDER_EVERY = [1, 2, 4, 6, 8, 12, 24];
+
+function StriderSettings({ snapshot }: { snapshot: Snapshot }) {
+  const { value, patch, state } = useSettings("strider");
+  const { signedIn } = snapshot.connections.strider;
+  return (
+    <Section
+      id="strider"
+      title="Strider"
+      note="Herald looks for invitations, fills in each form from your CV and emails you with the deadline. What the CV does not answer is left to you. A form is sent only after you approve it, and never with a required question open."
+      state={state}
+    >
+      <div className="space-y-5">
+        {!signedIn && (
+          <p className="rounded-xl bg-warn-wash px-3.5 py-2.5 text-13">
+            Not signed in, so nothing is checked.{" "}
+            <Link to="/settings#connections" className="underline">
+              Sign in under Settings
+            </Link>
+            .
+          </p>
+        )}
+        <div className="max-w-xs">
+          <Field label="Look for invitations every" hint="Invitations are often open for two days.">
+            {(id) => (
+              <Select
+                id={id}
+                value={String(value.everyHours)}
+                onChange={(hours) => patch({ everyHours: Number(hours) })}
+                options={STRIDER_EVERY.map((hours) => ({
+                  value: String(hours),
+                  label: hours === 1 ? "Hour" : `${hours} hours`,
+                }))}
+              />
+            )}
+          </Field>
+        </div>
+        <div>
+          <div className="mb-1 text-13 font-medium">Your answers</div>
+          <p className="mb-2 text-13 text-faint">
+            {value.answers.length
+              ? "Used again when a form asks the same thing. Remove one that is no longer true."
+              : "What you answer yourself on a form is kept here and used the next time it is asked."}
+          </p>
+          {value.answers.length > 0 && (
+            <ul className="divide-y rounded-xl border">
+              {value.answers.map((item) => (
+                <li key={item.question} className="flex items-start gap-3 px-3.5 py-2.5 text-13">
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-soft">{item.question}</span>
+                    <span className="line-clamp-3 font-medium">{item.value}</span>
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`Remove the answer to ${item.question}`}
+                    onClick={() =>
+                      patch({ answers: value.answers.filter((other) => other !== item) })
+                    }
+                    className="grid size-7 shrink-0 place-items-center rounded-md text-faint hover:bg-sunken hover:text-bad"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      </div>
+    </Section>
   );
 }
 

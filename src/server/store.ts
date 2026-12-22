@@ -130,8 +130,11 @@ export const DEFAULT_SETTINGS: Settings = {
       workingnomads: true,
       getonbrd: true,
       arbeitnow: false,
+      // Does nothing until Herald's Firefox is signed in there.
+      strider: true,
     },
   },
+  strider: { everyHours: 4, answers: [] },
   cvs: [],
   llm: { model: "claude-opus-5-6", effort: "medium" },
   notifyByEmail: true,
@@ -144,6 +147,7 @@ export const TASKS: TaskName[] = [
   "comment-article",
   "jobs",
   "applications",
+  "strider",
   "activity",
 ];
 
@@ -245,6 +249,7 @@ export class Store {
         ...saved.jobs,
         sources: { ...d.jobs.sources, ...saved.jobs?.sources },
       },
+      strider: { ...d.strider, ...saved.strider },
       llm: { ...d.llm, ...saved.llm },
     };
   }

@@ -61,21 +61,36 @@ const plainName = (name: string) =>
     .trim()
     .toLowerCase();
 
-/** By profile address, or by full name when LinkedIn shows the profile under another address. */
-export function isPerson(
-  person: { name: string; url: string },
-  seen: { name: string; url: string },
-): boolean {
-  const key = profileKey(person.url);
-  const other = profileKey(seen.url);
-  if (key && key === other) return true;
+interface Someone {
+  name: string;
+  url: string;
+}
+
+/**
+ * Whether someone is among these people: by profile address, or by full name when LinkedIn shows
+ * the profile under another address.
+ */
+export function among(people: Someone[]): (person: Someone) => boolean {
   // Posts link to some people by an internal code ("ACoAA…"). Two real addresses that differ are
   // two people, however common the name.
   const coded = (slug: string) => !slug || slug.startsWith("acoaa");
-  if (!coded(key) && !coded(other)) return false;
-  const name = plainName(person.name);
-  return name.includes(" ") && name === plainName(seen.name);
+  const keys = new Set<string>();
+  const names = new Set<string>();
+  const codedNames = new Set<string>();
+  for (const { name, url } of people) {
+    const key = profileKey(url);
+    if (key) keys.add(key);
+    names.add(plainName(name));
+    if (coded(key)) codedNames.add(plainName(name));
+  }
+  return ({ name, url }) => {
+    const key = profileKey(url);
+    if (key && keys.has(key)) return true;
+    const full = plainName(name);
+    return full.includes(" ") && (coded(key) ? names : codedNames).has(full);
+  };
 }
+export const isPerson = (person: Someone, seen: Someone) => among([seen])(person);
 
 export class FollowUps {
   constructor(private readonly deps: FollowUpDeps) {}
@@ -143,6 +158,7 @@ export class FollowUps {
     const waiting = await this.waitingForAccept();
     if (!waiting.length) return "No reminder waits for a connection";
     const connections = await this.deps.browsers.read((reader) => reader.connections());
+    await this.deps.store.sawConnections(connections);
     let accepted = 0;
     for (const job of waiting) {
       const person = job.reminder?.accept;

@@ -8,6 +8,7 @@ import type {
   FormAnswer,
   Job,
   JobTags,
+  OutreachItem,
   Post,
   PostImage,
   PostStyle,
@@ -69,6 +70,7 @@ import {
   type ListingProgress,
 } from "./jobs.ts";
 import { NeedsBrowser, type LinkedIn } from "./linkedin.ts";
+import { People } from "./people.ts";
 import type { Llm } from "./llm.ts";
 import { LinkedInBusy, type Listed } from "./pages.ts";
 import { limiter, pool } from "./pool.ts";
@@ -516,12 +518,16 @@ export class Tasks {
   private timer: ReturnType<typeof setInterval> | null = null;
 
   private readonly followUps: FollowUps;
+  private readonly people: People;
+  /** A scan just ended and today's People list has room for what it found. */
+  private fillPeople = false;
 
   constructor(private readonly deps: Deps) {
     this.followUps = new FollowUps({
       ...deps,
       notify: (settings, subject, text) => this.notify(settings, subject, text),
     });
+    this.people = new People({ ...deps, cv: (settings) => this.cvForScoring(settings) });
   }
 
   get states() {
@@ -599,6 +605,9 @@ export class Tasks {
       this.state.ssi.last !== null && this.deps.browsers.signedIn
         ? this.state.ssi.last + SSI_EVERY
         : null;
+    const { last } = this.state.people;
+    this.state.people.next =
+      this.fillPeople || last === null ? now : nextSlot(last, cadence.draftHour, false);
     this.state.activity.next = (this.state.activity.last ?? now - 6 * HOUR + 30_000) + 6 * HOUR;
     for (const name of TASKS) {
       const retry = this.retryAt[name];
@@ -660,6 +669,7 @@ export class Tasks {
     }
     task.running = true;
     if (name === "jobs") this.unfinished = false;
+    if (name === "people") this.fillPeople = false;
     task.message = null;
     task.progress = { done: 0, total: 100, step: "Starting" };
     this.deps.store.changed();
@@ -692,8 +702,11 @@ export class Tasks {
                       ? await this.tagWithClaude(report)
                       : name === "ssi"
                         ? await this.readSsi(report)
-                        : await this.refreshActivity(undefined, report);
+                        : name === "people"
+                          ? await this.people.refresh(report)
+                          : await this.refreshActivity(undefined, report);
       delete this.retryAt[name];
+      if (name === "jobs" || name === "comment-post") this.fillPeople = await this.people.short();
       Object.assign(task, { ok: true, message, last: Date.now() });
       Object.assign(run, { ok: true, message });
     } catch (error) {
@@ -725,6 +738,18 @@ export class Tasks {
     const reading = toReading(pages, Date.now());
     await store.saveSsi({ reading });
     return `Read your LinkedIn profile, ${reading.connections ?? "your"} connections and the last 90 days of activity`;
+  }
+
+  // ———————————————————————————————————————— people
+
+  async markPerson(id: string, status: OutreachItem["status"]) {
+    if (!(await this.people.mark(id, status)))
+      throw new TaskError("That is no longer on your People list");
+  }
+
+  async editPerson(id: string, text: string) {
+    if (!(await this.people.edit(id, text)))
+      throw new TaskError("That is no longer on your People list");
   }
 
   // ———————————————————————————————————————— activity
@@ -1206,7 +1231,15 @@ export class Tasks {
         skip: new Set(past.map((item) => item.target.url)),
         skipTexts: new Set(past.map((item) => opening(item.target.excerpt))),
         learned,
-        reader,
+        // Your feed goes by here too, and the People list picks its posts from it.
+        reader: reader && {
+          ...reader,
+          posts: async (url, how) => {
+            const posts = await reader.posts(url, how);
+            await this.people.keepPosts(posts);
+            return posts;
+          },
+        },
         report: (done, total, step) => report(Math.min(1, done / total) * 60, step),
       }),
     );
@@ -1798,6 +1831,7 @@ export class Tasks {
             });
           if (!batch) continue;
           for (const post of batch) found.set(post.id, post);
+          if (url === FEED_URL) await this.people.keepPosts(batch);
           read.add(url);
           checkpoint.set("posts", {
             urls: [...read],

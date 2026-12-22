@@ -1,4 +1,5 @@
-import type { Engagement, Post, Settings } from "./types.ts";
+import { countTicks } from "./people.ts";
+import type { Engagement, Post, Settings, Tick } from "./types.ts";
 
 /**
  * An estimate of LinkedIn's Social Selling Index, which free accounts can no longer open.
@@ -117,7 +118,7 @@ const fade = (count: number, k: number) => 1 - Math.exp(-count / k);
 const grow = (count: number, from: number, full: number) =>
   Math.min(1, Math.log1p(count / from) / Math.log1p(full / from));
 
-const plural = (count: number, one: string, many = `${one}s`) =>
+const plural = (count: number, one: string, many = one === "search" ? "searches" : `${one}s`) =>
   `${count.toLocaleString("en-US")} ${count === 1 ? one : many}`;
 
 interface Part extends Signal {
@@ -145,7 +146,13 @@ function part(
   };
 }
 
-/** A habit you told, or the range people like you fall in. */
+/**
+ * A habit you told, or the range people like you fall in, with what you ticked in the People list.
+ *
+ * What you told already covers everything you do, the list included, so the two are never added:
+ * the higher one counts. A typical value stands for what you do outside the list, so there the
+ * ticked ones come on top. Either way a tick never lowers the estimate.
+ */
 function told(
   label: string,
   max: number,
@@ -153,9 +160,26 @@ function told(
   usual: [number, number, number],
   share: (value: number) => number,
   detail: (value: number) => string,
+  ticked: {
+    count: number;
+    /** The count in the unit of the habit. */
+    rate: number;
+    unit: string;
+    /** Together with a typical value, when that is not their sum. */
+    join?: (typical: number, rate: number) => number;
+  } = { count: 0, rate: 0, unit: "" },
 ): Part {
-  return value === null
-    ? part(label, max, usual.map(share) as [number, number, number], "Not known, a typical value")
+  const { count, rate, unit, join = (typical, more) => typical + more } = ticked;
+  const list = `${plural(count, unit)} ticked in People`;
+  if (value === null)
+    return part(
+      label,
+      max,
+      usual.map((typical) => share(join(typical, rate))) as [number, number, number],
+      count ? `${list}, the rest a typical value` : "Not known, a typical value",
+    );
+  return rate > value
+    ? part(label, max, share(rate), `${list}, more than you said`)
     : part(label, max, share(value), detail(value));
 }
 
@@ -199,11 +223,13 @@ export interface SsiInput {
   profile: Settings["profile"];
   posts: Pick<Post, "status" | "doneAt">[];
   engagements: Pick<Engagement, "status" | "doneAt">[];
+  /** What you ticked in the People list. */
+  ticks: Tick[];
   now: number;
 }
 
 /** The parts of the score, each a list of signals, before any real score is considered. */
-function measure({ state, profile, posts, engagements, now }: SsiInput) {
+function measure({ state, profile, posts, engagements, ticks, now }: SsiInput) {
   const { reading, habits } = state;
   // What went out through Herald after the reading is added to it. Without one it is all there is.
   const since = Math.max(reading?.at ?? 0, now - WINDOW_DAYS * DAY);
@@ -211,6 +237,9 @@ function measure({ state, profile, posts, engagements, now }: SsiInput) {
     items.filter((item) => item.status === "done" && (item.doneAt ?? 0) > since).length;
   const newPosts = sent(posts);
   const newComments = sent(engagements);
+  // The reading counts reactions, so only the ones after it are added. It sees none of the others.
+  const ticked = countTicks(ticks, now - WINDOW_DAYS * DAY, since);
+  const weekly = (count: number, unit: string) => ({ count, rate: count / WEEKS, unit });
   /** Exact with a reading; otherwise at least what Herald sent. */
   const counted = (
     label: string,
@@ -286,6 +315,11 @@ function measure({ state, profile, posts, engagements, now }: SsiInput) {
         [1, 4, 7],
         (days) => Math.min(1, days / 7),
         perWeek("days"),
+        {
+          ...weekly(ticked.activeDays, "day"),
+          // A day can be both ticked and typical, so only the other days are guessed.
+          join: (typical, days) => days + (7 - days) * (typical / 7),
+        },
       ),
       told(
         "People searches",
@@ -294,6 +328,7 @@ function measure({ state, profile, posts, engagements, now }: SsiInput) {
         [0, 2, 10],
         (count) => fade(count * WEEKS, 60),
         perWeek("searches"),
+        weekly(ticked.searches, "search"),
       ),
       told(
         "Profiles you open",
@@ -302,6 +337,7 @@ function measure({ state, profile, posts, engagements, now }: SsiInput) {
         [0, 5, 20],
         (count) => fade(count * WEEKS, 100),
         perWeek("profiles"),
+        weekly(ticked.profileViews, "profile"),
       ),
       part("Sales Navigator searches and saved leads", 6, 0, "Only with a paid seat"),
     ],
@@ -319,7 +355,7 @@ function measure({ state, profile, posts, engagements, now }: SsiInput) {
         "Reactions you leave",
         4,
         reading?.reactions,
-        0,
+        ticked.reactions,
         8,
         (n) => fade(n, 40),
         (n) => plural(n, "reaction"),
@@ -349,6 +385,7 @@ function measure({ state, profile, posts, engagements, now }: SsiInput) {
         (count) => fade(count * WEEKS, 60) * (0.4 + 0.6 * ((habits.replyRate ?? 40) / 100)),
         (count) =>
           `${count} a week, ${habits.replyRate === null ? "about 40" : habits.replyRate}% answered`,
+        weekly(ticked.messages, "message"),
       ),
       told(
         "Groups",
@@ -357,6 +394,7 @@ function measure({ state, profile, posts, engagements, now }: SsiInput) {
         [0, 1, 8],
         (count) => fade(count, 4),
         (count) => plural(count, "group"),
+        { count: ticked.groups, rate: ticked.groups, unit: "group" },
       ),
     ],
     relationships: [

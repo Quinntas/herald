@@ -450,6 +450,46 @@ export interface Job {
   error: string | null;
 }
 
+/** connect: look someone up. react: leave a reaction. message: write to a new connection. */
+export type OutreachKind = "connect" | "react" | "message" | "group" | "endorse";
+
+/** One line of the People list. You do it on LinkedIn; Herald only prepares it. */
+export interface OutreachItem {
+  /** The kind and whom or what it is about, so nothing is listed twice. */
+  id: string;
+  kind: OutreachKind;
+  status: "open" | "done" | "skipped";
+  /** The last day it was on the list: "2026-12-22". */
+  day: string;
+  createdAt: number;
+  doneAt: number | null;
+  /** Whom it is about, or who wrote the post. Null for groups. */
+  person: Pick<Poster, "name" | "headline" | "url"> | null;
+  /** Why it is here: the role they posted, how the post starts, the topic. */
+  about: string;
+  /** The page to open: a profile, a post or a search for groups. */
+  url: string;
+  /** The connection note or the message, for you to copy. */
+  text: string;
+  flags: PrivacyFlag[];
+  /** The job they posted. A message ticked here counts as sent there too. */
+  jobId: string | null;
+}
+
+/** Something you did, for the SSI estimate. */
+export interface Tick {
+  kind: OutreachKind;
+  at: number;
+}
+
+export interface PeopleList {
+  /** The day the list is for. Null: none was made yet. */
+  day: string | null;
+  items: OutreachItem[];
+  /** The last 90 days, and every group you joined. */
+  ticks: Tick[];
+}
+
 export interface ActivityItem {
   id: string;
   /** "thread": a conversation with a coding agent in T3 Code. */
@@ -484,6 +524,8 @@ export type TaskName =
   | "tags"
   /** Reads your own LinkedIn pages for the SSI estimate. Weekly, once you ran it yourself. */
   | "ssi"
+  /** Makes today's People list from what the other tasks already read. */
+  | "people"
   | "activity";
 
 /** How far a running task is. `total` is 1 to 100; `step` says what is happening in words. */
@@ -672,6 +714,7 @@ export interface Snapshot {
   tasks: Record<TaskName, TaskState>;
   connections: Connections;
   ssi: SsiState;
+  people: PeopleList;
   /** The form being filled in, if one is open. */
   filling: FillSession | null;
 }

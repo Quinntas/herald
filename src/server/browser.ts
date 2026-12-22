@@ -563,7 +563,10 @@ export class Browsers {
    */
   read<T>(work: (reader: Reader) => Promise<T>): Promise<T> {
     return this.withTab(async (tab) => {
-      if (!this.signedIn) throw new BrowserError("Herald's Firefox is not signed in to LinkedIn");
+      if (!this.signedIn)
+        throw new BrowserError(
+          "Herald's Firefox is not signed in to LinkedIn. Sign in from Settings → Browser",
+        );
       return work({
         get: (url) => this.fetchInside(tab, url, "include"),
         visit: (url) => this.fetchInside(tab, url, "omit"),

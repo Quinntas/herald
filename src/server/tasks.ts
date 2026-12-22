@@ -27,6 +27,7 @@ import type {
 } from "../core/types.ts";
 import { pageName } from "../core/follow.ts";
 import { homeOf, reachOf, type Home } from "../core/places.ts";
+import { recipientProblem, wrongMailbox } from "../core/mailbox.ts";
 import { formIn, NO_TAGS, SMALL, tagsFrom as signsIn } from "../core/tags.ts";
 import {
   answered,
@@ -59,6 +60,7 @@ import {
   type FeedPost,
 } from "./hiring.ts";
 import {
+  applyEmails,
   extractEmails,
   FETCHERS,
   linkedin as linkedinJobs,
@@ -561,6 +563,7 @@ export class Tasks {
     for (const job of await this.deps.store.jobsWith("sending"))
       if (job.strider) await this.deps.store.saveJob({ ...job, status: "scheduled" });
     await this.tagByRules();
+    await this.dropWrongMailboxes();
     await this.plan();
     this.timer = setInterval(() => void this.tick(), 30_000);
     setTimeout(() => void this.tick(), 5_000);
@@ -1684,7 +1687,7 @@ export class Tasks {
     const { settings, checkpoint, errors, progress } = scan;
     // The same role often shows up on several boards. Keep the copy with an email, else the first.
     const byRole = new Map<string, Found>();
-    const hasEmail = (item: Found) => (item.emails ?? extractEmails(item.description)).length > 0;
+    const hasEmail = (item: Found) => (item.emails ?? applyEmails(item.description)).length > 0;
     for (const found of all) {
       const key = `${found.company}|${found.title}`.toLowerCase().replace(/[^\p{L}\p{N}|]/gu, "");
       const current = byRole.get(key);
@@ -1757,7 +1760,9 @@ export class Tasks {
             const picked = group[result.number - 1];
             if (!picked) continue;
             const { job, found } = picked;
-            const applyTo = result.applyTo ? extractEmails(result.applyTo)[0] : undefined;
+            const applyTo = extractEmails(result.applyTo ?? "").find(
+              (email) => !wrongMailbox(email, found.description),
+            );
             const emails = applyTo
               ? [applyTo, ...job.emails.filter((email) => email !== applyTo)]
               : job.emails;
@@ -1936,7 +1941,7 @@ export class Tasks {
               continue;
             }
             // An address counts only when the post itself has it.
-            const inPost = extractEmails(post.text);
+            const inPost = applyEmails(post.text);
             const applyTo = extractEmails(result.applyTo ?? "").find((email) =>
               inPost.includes(email),
             );
@@ -2148,7 +2153,10 @@ export class Tasks {
           status: reviewing ? "drafted" : job.status,
           email: withEmail
             ? {
-                to: extractEmails(draft.to)[0] ?? job.emails[0] ?? "",
+                to:
+                  extractEmails(draft.to).find((to) => job.emails.includes(to)) ??
+                  job.emails[0] ??
+                  "",
                 subject: clip(draft.subject, 160),
                 body: `${draft.body.trim()}${signature ? `\n\n${signature}` : ""}`,
                 cvId: this.pickCv(settings, draft.lang)?.id ?? null,
@@ -2284,6 +2292,37 @@ export class Tasks {
 
   // ———————————————————————————————————————— tags
 
+  /**
+   * Once, at the start: takes out addresses that never took applications, such as the one for
+   * disability accommodations, and the drafts written to them.
+   */
+  private async dropWrongMailboxes() {
+    const { store } = this.deps;
+    if (await store.getMeta("mailboxesChecked")) return;
+    const open = (await store.jobsWith("new", "drafted", "failed")).filter(
+      (it) => it.emails.length,
+    );
+    const fixed: Job[] = [];
+    for (const { id } of open) {
+      const found = await store.job(id);
+      if (!found) continue;
+      const { job, description } = found;
+      const emails = job.emails.filter((email) => !wrongMailbox(email, description));
+      if (emails.length === job.emails.length) continue;
+      const stays = !job.email || emails.includes(job.email.to);
+      fixed.push({
+        ...job,
+        emails,
+        email: stays ? job.email : null,
+        status: stays || job.message ? job.status : "new",
+        error: stays ? job.error : null,
+      });
+    }
+    await store.saveJobs(fixed);
+    await store.setMeta("mailboxesChecked", Date.now());
+    if (fixed.length) console.log(`[herald] took wrong mailboxes off ${fixed.length} jobs`);
+  }
+
   /** Jobs from before there were tags get theirs from their own words, once, at the start. */
   private async tagByRules() {
     const untagged = await this.deps.store.jobsToTag("missing");
@@ -2351,6 +2390,8 @@ export class Tasks {
       throw new TaskError("Connect Google in Settings first");
     if (!extractEmails(found.job.email.to).length)
       throw new TaskError("The recipient is not a valid email");
+    const problem = recipientProblem(found.job.email.to, found.description);
+    if (problem) throw new TaskError(problem);
     await this.deps.store.saveJob({ ...found.job, status: "scheduled", error: null });
     void this.sendDue();
   }
@@ -2788,6 +2829,9 @@ export class Tasks {
     if (!email) return;
     await store.saveJob({ ...job, status: "sending" });
     try {
+      // Asked again at the last moment: it may have been approved before Herald knew better.
+      const problem = recipientProblem(email.to, (await store.job(job.id))?.description ?? "");
+      if (problem) throw new TaskError(problem);
       const settings = await store.settings();
       const cv = settings.cvs.find((item) => item.id === email.cvId);
       const attachments = [];

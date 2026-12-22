@@ -1,5 +1,5 @@
 import type { Poster, Settings } from "../core/types.ts";
-import { extractEmails, ROLE, TECH } from "./jobs.ts";
+import { applyEmails, ROLE, TECH } from "./jobs.ts";
 import { cleanUrl, postedFromUrl } from "./pages.ts";
 
 /**
@@ -153,7 +153,7 @@ export function postRank(post: FeedPost, settings: Settings): number {
   if (/remot[eoa]|home office|latam|brazil|brasil/i.test(text)) score += 4;
   if (settings.jobs.exclude.some((word) => word.trim() && text.includes(word.trim().toLowerCase())))
     score -= 4;
-  if (extractEmails(post.text).length) score += 3;
+  if (applyEmails(post.text).length) score += 3;
   return score;
 }
 

@@ -3,7 +3,7 @@ import { fillPrompt, formPrompt } from "./prompts.ts";
 import { DEFAULT_SETTINGS } from "./store.ts";
 import { booleanProblem, linkedinQuery } from "../core/boolean.ts";
 import { mime } from "./google.ts";
-import { extractEmails, htmlToText } from "./jobs.ts";
+import { applyEmails, extractEmails, htmlToText } from "./jobs.ts";
 import { urnFromUrl } from "./linkedin.ts";
 import { scanText } from "./privacy.ts";
 import { nextSlot } from "./tasks.ts";
@@ -154,4 +154,26 @@ test("what you said about race, health or identity numbers stays out of both for
     expect(system + prompt).toContain("30 days");
     expect(system + prompt).not.toContain("SECRET");
   }
+});
+
+test("an application goes only to an address that takes them", () => {
+  for (const [text, emails] of [
+    ["If you need help applying, write to reasonableaccommodations@acme.com.", []],
+    [
+      "Our recruiters write from @acme.com. For a disability accommodation, contact people@acme.com.",
+      [],
+    ],
+    [
+      "Report suspicious messages to trust@acme.com.\nSend your CV to jobs@acme.com",
+      ["jobs@acme.com"],
+    ],
+    ["We welcome people with disabilities. Send your CV to talent@acme.com", ["talent@acme.com"]],
+    [
+      "Accommodation requests: people@acme.com.\nTo apply, email people@acme.com",
+      ["people@acme.com"],
+    ],
+    ["To apply or ask for an accommodation, email hiring@acme.com", ["hiring@acme.com"]],
+    ["Envie seu currículo para vagas@acme.com.br", ["vagas@acme.com.br"]],
+  ] as const)
+    expect([text, applyEmails(text)]).toEqual([text, [...emails]]);
 });

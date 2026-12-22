@@ -436,8 +436,10 @@ export interface Job {
   strider?: StriderForm;
   /** Missing on jobs found before Herald tagged them, until the next start. */
   tags?: JobTags;
-  /** A known application form the posting links to. */
+  /** The application form or page the posting leads to. */
   form?: { name: string; url: string } | null;
+  /** On LinkedIn, and only through its own Easy Apply. */
+  easyApply?: boolean;
   reminder?: Reminder | null;
   /** Emails about it, oldest first. */
   replies?: JobReply[];

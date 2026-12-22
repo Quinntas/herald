@@ -9,6 +9,7 @@ import {
   isSecret,
   optionFor,
   plainLabel,
+  SAYS_CLOSED,
   SAYS_SENT,
   savedAnswer,
 } from "./fill.ts";
@@ -118,6 +119,10 @@ describe("buttons", () => {
       ["Next", true, true, "next"],
       ["Save and continue", true, true, "next"],
       ["Close window", false, true, "other"],
+      ["Next.js", false, false, "other"],
+      ["Candidate Privacy", false, false, "other"],
+      ["Candidatar-se", false, false, "open"],
+      ["Candidate-se", false, false, "open"],
     ] as const)
       expect([label, buttonKind(label, sends, hasFields)]).toEqual([label, kind]);
   });
@@ -130,7 +135,18 @@ test("tells a confirmation from an invitation to apply", () => {
   expect(SAYS_SENT.test("Submit your application today")).toBe(false);
 });
 
-test("opens public websites only, and not LinkedIn's own form", () => {
+test("tells when the opening is gone", () => {
+  for (const text of [
+    "This job posting is closed and the position is probably filled.",
+    "This position has been filled",
+    "We are no longer accepting applications",
+    "Vaga encerrada",
+  ])
+    expect([text, SAYS_CLOSED.test(text)]).toEqual([text, true]);
+  expect(SAYS_CLOSED.test("Apply before the role closes on Friday")).toBe(false);
+});
+
+test("opens public websites only, and no page of LinkedIn but a job", () => {
   expect(formAddress(" jobs.example.com/1 ")).toEqual({ url: "https://jobs.example.com/1" });
   for (const text of [
     "file:///etc/passwd",
@@ -140,7 +156,7 @@ test("opens public websites only, and not LinkedIn's own form", () => {
     "http://[::1]/",
     "https://user:pass@example.com",
     "hello there",
-    "https://www.linkedin.com/jobs/view/1",
+    "https://www.linkedin.com/in/ana-example",
   ])
     expect([text, "problem" in formAddress(text)]).toEqual([text, true]);
 });

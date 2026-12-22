@@ -5,17 +5,20 @@ import {
   CircleCheck,
   Circle,
   ExternalLink,
+  BellRing,
+  MailOpen,
   MessageSquareText,
   PenLine,
 } from "lucide-react";
 import type { ReactNode } from "react";
-import type { DraftStatus, Snapshot, TaskName } from "@core/types.ts";
+import { hasNews } from "@core/openings.ts";
+import { REPLY_LABEL, type DraftStatus, type Snapshot, type TaskName } from "@core/types.ts";
 import { useSnapshot } from "../lib/data.ts";
 import { useNow } from "../lib/hooks.ts";
 import { href, Link } from "../lib/router.tsx";
 import { dateTime, Dot, when } from "../ui/bits.tsx";
-import { JobStatusPill, mediaUrl, StatusPill } from "../ui/feed.tsx";
-import { cx, Page, Panel, Stat } from "../ui/kit.tsx";
+import { JobStatusPill, mediaUrl, STAGE_TONE, StatusPill } from "../ui/feed.tsx";
+import { cx, Page, Panel, Pill, Stat } from "../ui/kit.tsx";
 import { Bar, TASK_LABEL, TaskProgress } from "../ui/progress.tsx";
 
 const DAY = 86_400_000;
@@ -161,6 +164,8 @@ const TASKS: { name: TaskName; to: string }[] = [
   { name: "comment-article", to: "/comments/articles" },
   { name: "jobs", to: "/jobs" },
   { name: "strider", to: "/jobs" },
+  { name: "mail", to: "/jobs?view=applied" },
+  { name: "connections", to: "/jobs" },
 ];
 
 /**
@@ -273,7 +278,12 @@ export function Inbox() {
     (item) => item.status === "pending" || item.status === "failed",
   );
   const jobsWaiting = jobs.filter((job) => job.status === "drafted" || job.status === "failed");
-  const total = postsWaiting.length + commentsWaiting.length + jobsWaiting.length;
+  const news = jobs.filter(hasNews);
+  const total =
+    postsWaiting.length +
+    commentsWaiting.length +
+    jobsWaiting.filter((job) => !hasNews(job)).length +
+    news.length;
 
   const scheduled = [
     ...posts
@@ -291,6 +301,14 @@ export function Inbox() {
         label: "Comment goes out",
         title: `On ${item.target.author}'s ${item.kind}`,
         to: href(item.kind === "post" ? "/comments/posts" : "/comments/articles", { id: item.id }),
+      })),
+    ...jobs
+      .filter((job) => job.reminder?.at && !job.reminder.due)
+      .map((job) => ({
+        at: job.reminder?.at ?? 0,
+        label: "Reminder",
+        title: `${job.title} at ${job.company}`,
+        to: href("/jobs", { id: job.id }),
       })),
     ...TASKS.filter(({ name }) => tasks[name].next).map(({ name, to }) => ({
       at: tasks[name].next ?? 0,
@@ -319,7 +337,7 @@ export function Inbox() {
       title={`${greeting()}${settings.profile.name ? `, ${settings.profile.name.split(" ")[0]}` : ""}`}
       lead={
         total
-          ? `${total} ${total === 1 ? "thing waits" : "things wait"} for your approval. Everything else runs on its own.`
+          ? `${total} ${total === 1 ? "thing waits" : "things wait"} for you. Everything else runs on its own.`
           : "Nothing waits for you. Herald keeps going on its own."
       }
     >
@@ -337,6 +355,35 @@ export function Inbox() {
               </p>
             ) : (
               <div className="divide-y border-t">
+                {news.map((job) => {
+                  const { reminder } = job;
+                  const reply = job.replies?.findLast(
+                    (item) => !item.seen && item.kind !== "received",
+                  );
+                  return (
+                    <Waiting
+                      key={job.id}
+                      to={href("/jobs", {
+                        id: job.id,
+                        ...(job.status === "sent" || job.status === "applied"
+                          ? { view: "applied" }
+                          : {}),
+                      })}
+                      label={`${reply ? "Reply" : reminder?.due?.why === "accepted" ? "Connection accepted" : "Reminder"} · ${job.company}`}
+                      icon={reply ? <MailOpen /> : <BellRing />}
+                      meta={
+                        reply ? (
+                          <Pill tone={STAGE_TONE[reply.kind]}>{REPLY_LABEL[reply.kind]}</Pill>
+                        ) : null
+                      }
+                    >
+                      {reply?.summary ??
+                        (reminder?.due?.why === "accepted"
+                          ? `${reminder.accept?.name || "They"} accepted. ${reminder.note || `Write to them about ${job.title}`}`
+                          : reminder?.note || job.title)}
+                    </Waiting>
+                  );
+                })}
                 {postsWaiting.map((post) => (
                   <Waiting
                     key={post.id}
@@ -371,26 +418,28 @@ export function Inbox() {
                     {item.target.title || item.target.author}
                   </Waiting>
                 ))}
-                {jobsWaiting.map((job) => (
-                  <Waiting
-                    key={job.id}
-                    to={href("/jobs", { id: job.id })}
-                    label={`Application · ${job.company}`}
-                    icon={<Briefcase />}
-                    meta={
-                      <>
-                        {job.strider?.deadline && (
-                          <span className="text-2xs text-warn">
-                            closes {when(job.strider.deadline, now)}
-                          </span>
-                        )}
-                        <JobStatusPill job={job} />
-                      </>
-                    }
-                  >
-                    {job.title}
-                  </Waiting>
-                ))}
+                {jobsWaiting
+                  .filter((job) => !hasNews(job))
+                  .map((job) => (
+                    <Waiting
+                      key={job.id}
+                      to={href("/jobs", { id: job.id })}
+                      label={`Application · ${job.company}`}
+                      icon={<Briefcase />}
+                      meta={
+                        <>
+                          {job.strider?.deadline && (
+                            <span className="text-2xs text-warn">
+                              closes {when(job.strider.deadline, now)}
+                            </span>
+                          )}
+                          <JobStatusPill job={job} />
+                        </>
+                      }
+                    >
+                      {job.title}
+                    </Waiting>
+                  ))}
               </div>
             )}
           </Panel>

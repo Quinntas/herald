@@ -1,17 +1,22 @@
+import type { GmailMessage } from "./mail.ts";
 import type { Vault } from "./vault.ts";
 
 /**
  * Gmail and Drive through your own Google Cloud OAuth client, with the narrowest scopes that do
- * the job: `gmail.send` can send mail but not read it, and `drive.file` reaches only the files
- * Herald creates (your CVs, converted to PDF, and an archive of what was published).
+ * the job: `gmail.send` sends mail, `gmail.readonly` reads it to find replies to your
+ * applications, and `drive.file` reaches only the files Herald creates (your CVs, converted to
+ * PDF, and an archive of what was published). Google lets you leave any of them out when you
+ * connect; without the reading one, everything else still works.
  */
 
 const AUTH = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN = "https://oauth2.googleapis.com/token";
+const READ_MAIL = "https://www.googleapis.com/auth/gmail.readonly";
 const SCOPES = [
   "openid",
   "email",
   "https://www.googleapis.com/auth/gmail.send",
+  READ_MAIL,
   "https://www.googleapis.com/auth/drive.file",
 ];
 const FOLDER = "application/vnd.google-apps.folder";
@@ -22,6 +27,8 @@ export interface GoogleSession {
   expiresAt: number;
   email: string;
   folderId: string | null;
+  /** What you allowed. Missing on sessions from before Herald could read mail. */
+  scopes?: string[];
 }
 
 export class GoogleError extends Error {
@@ -133,6 +140,7 @@ export class Google {
       access_token?: string;
       refresh_token?: string;
       expires_in?: number;
+      scope?: string;
       error?: string;
       error_description?: string;
     } | null;
@@ -145,7 +153,12 @@ export class Google {
         response.status,
       );
     }
-    return data as { access_token: string; refresh_token?: string; expires_in?: number };
+    return data as {
+      access_token: string;
+      refresh_token?: string;
+      expires_in?: number;
+      scope?: string;
+    };
   }
 
   async finish(code: string): Promise<GoogleSession> {
@@ -171,6 +184,7 @@ export class Google {
       expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
       email: me.email,
       folderId: null,
+      scopes: data.scope?.split(" ") ?? [],
     };
     await this.vault.set("google", session);
     session.folderId = await this.folder(session).catch(() => null);
@@ -240,6 +254,33 @@ export class Google {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ raw: b64url(raw) }),
     })) as { id: string; threadId: string };
+  }
+
+  /** You allowed reading mail when you connected. */
+  async canRead(): Promise<boolean> {
+    return Boolean((await this.session())?.scopes?.includes(READ_MAIL));
+  }
+
+  /** Ids of the messages a Gmail search finds, newest first. */
+  async searchMail(query: string, most: number): Promise<string[]> {
+    const ids: string[] = [];
+    let page = "";
+    do {
+      const params = new URLSearchParams({ q: query, maxResults: String(Math.min(100, most)) });
+      if (page) params.set("pageToken", page);
+      const data = (await this.api(
+        `https://gmail.googleapis.com/gmail/v1/users/me/messages?${params}`,
+      )) as { messages?: { id: string }[]; nextPageToken?: string };
+      ids.push(...(data.messages ?? []).map((message) => message.id));
+      page = data.nextPageToken ?? "";
+    } while (page && ids.length < most);
+    return ids.slice(0, most);
+  }
+
+  async mail(id: string, format: "full" | "metadata" = "full"): Promise<GmailMessage> {
+    return (await this.api(
+      `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=${format}`,
+    )) as GmailMessage;
   }
 
   /** Herald's folder in Drive, made on first use. */

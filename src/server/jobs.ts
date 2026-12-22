@@ -1,5 +1,9 @@
-import type { Job, JobSource, Poster, Settings } from "../core/types.ts";
+import type { Job, JobSource, JobTags, Poster, Settings } from "../core/types.ts";
 import { linkedinQuery } from "../core/boolean.ts";
+import { offField } from "../core/field.ts";
+import { homeOf, placeOf, reachOf, type Home } from "../core/places.ts";
+import { formIn, SMALL, tagsFrom } from "../core/tags.ts";
+import { pool } from "./pool.ts";
 
 /**
  * Job sources. Each one reads a public listing the way a visitor would, at a polite pace, and
@@ -23,6 +27,8 @@ export interface Found {
   /** Hiring posts only: who wrote it, and how it says to apply. */
   poster?: Poster;
   how?: string | null;
+  /** What the board itself says about the company, which beats what the text gives away. */
+  tags?: Partial<JobTags>;
 }
 
 const UA =
@@ -152,28 +158,39 @@ const asVisitor: Read = async (url) => {
   return response && { status: response.status, text: await response.text().catch(() => "") };
 };
 
-class Paced {
-  private last = 0;
+/**
+ * Asks for several addresses at once, with one pace for all of them. LinkedIn telling one of them
+ * to slow down slows them all for the rest of the scan.
+ */
+export class Paced {
+  private free = 0;
+  private slower = 1;
+  /** How many may wait for an answer at the same time. */
+  readonly lanes: number;
   constructor(
     private readonly deadline: number,
     private readonly read: Read = asVisitor,
-    private readonly gap = read === asVisitor ? 2600 : 1500,
-  ) {}
+    private readonly gap = read === asVisitor ? 2600 : 600,
+    private readonly backoff = 12_000,
+  ) {
+    this.lanes = read === asVisitor ? 1 : 3;
+  }
 
   get out() {
     return Date.now() > this.deadline;
   }
 
   async get(url: string): Promise<string | null> {
-    for (let attempt = 1; attempt <= 4; attempt += 1) {
-      if (this.out) return null;
-      const wait = this.last + this.gap + Math.random() * 900 - Date.now();
-      if (wait > 0) await Bun.sleep(wait);
-      this.last = Date.now();
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const at = Math.max(Date.now(), this.free);
+      if (at > this.deadline) return null;
+      this.free = at + this.gap * this.slower * (1 + Math.random() * 0.6);
+      await Bun.sleep(at - Date.now());
       const response = await this.read(url);
       if (response?.status === 200) return response.text;
       if (response && response.status !== 429 && response.status < 500) return null;
-      await Bun.sleep(Math.max(0, Math.min(this.deadline - Date.now(), 15_000 * attempt)));
+      this.slower = Math.min(4, this.slower * 1.5);
+      this.free = Math.max(this.free, Date.now() + this.backoff * attempt);
     }
     return null;
   }
@@ -208,15 +225,42 @@ function parseCards(html: string): Card[] {
   return cards;
 }
 
-/** Pages of ten to go through per search. LinkedIn stops listing somewhere before 500. */
-const MOST_PAGES = 40;
-/** Postings opened in full per scan. More than Claude scores, so none is opened for nothing. */
-const MOST_READ = 150;
+/** Pages of ten to go through per search. */
+const MOST_PAGES = 15;
+/** Elsewhere, almost everything is remote inside another country, so a short look is enough. */
+const MOST_PAGES_AWAY = 2;
+/** Postings opened in full per scan. */
+const MOST_READ = 90;
+
+/** Searches that find companies hiring their first engineers. */
+const STARTUP_SEARCH =
+  '"founding engineer" OR "founding software engineer" OR "founding ai engineer" OR "first engineer" OR "engenheiro fundador"';
+/** LinkedIn has no size filter for visitors; small companies say so in these words. */
+const SMALL_SEARCH =
+  '("small team" OR "early stage" OR "seed stage" OR "series a" OR startup) AND (engineer OR developer OR engenheiro OR desenvolvedor) AND (senior OR sênior OR staff OR lead)';
+
+/** Every LinkedIn search of a scan: yours, then the ones the startup and small company steps add. */
+export function linkedinSearches({ jobs }: Settings): string[] {
+  const written = jobs.searches.map((search) => search.trim()).filter(Boolean);
+  const own = (written.length ? written : jobs.queries).map(linkedinQuery);
+  return [
+    ...own,
+    ...(jobs.startups ? [STARTUP_SEARCH] : []),
+    ...(jobs.small ? [SMALL_SEARCH] : []),
+  ];
+}
 
 /** How far a LinkedIn scan is, to go on from there after a restart. */
 export interface ListingProgress {
   cards: Card[];
-  open: { keywords: string; location: string; page: number; done: boolean; empty: number }[];
+  open: {
+    keywords: string;
+    location: string;
+    away: boolean;
+    page: number;
+    done: boolean;
+    empty: number;
+  }[];
   /** Postings read in full, by id. */
   full: Record<string, string>;
   /** Milliseconds of the time budget used. */
@@ -230,6 +274,14 @@ export interface LinkedinOptions {
   from?: ListingProgress;
   /** Called after every answer. */
   save?: (progress: () => ListingProgress) => void;
+  /** The CV, to pass over jobs built on something it does not mention. */
+  cv?: string;
+}
+
+export interface LinkedinResult {
+  jobs: Found[];
+  /** Everything there was in the window was looked at, so the next scan can start from here. */
+  complete: boolean;
 }
 
 /** Plain role words like "Senior Backend Engineer" become "senior AND backend AND engineer". */
@@ -239,24 +291,31 @@ export async function linkedin(
   maxAgeDays: number,
   report: (part: number, step: string) => void = () => {},
   options: LinkedinOptions = {},
-): Promise<Found[]> {
-  const { searches, queries, locations, remoteOnly } = settings.jobs;
+): Promise<LinkedinResult> {
+  const { locations, remoteOnly } = settings.jobs;
   const minutes = options.minutes ?? settings.jobs.linkedinMinutes;
-  if (minutes <= 0) return [];
+  if (minutes <= 0) return { jobs: [], complete: false };
   const { from } = options;
+  const home = homeOf(settings.profile.contact.location);
   const started = Date.now() - (from?.spent ?? 0);
   const budget = minutes * 60_000;
   const http = new Paced(started + budget, options.read);
-  const written = searches.map((search) => search.trim()).filter(Boolean);
-  const terms = (written.length ? written : queries).map(linkedinQuery);
   const places = locations.length ? locations : ["Worldwide"];
   const cards = new Map((from?.cards ?? []).map((card) => [card.id, card]));
   const full: Record<string, string> = { ...from?.full };
-  // Page by page across every search, so a short budget still covers them all.
+  const terms = linkedinSearches(settings);
   const open =
     from?.open ??
     terms.flatMap((keywords) =>
-      places.map((location) => ({ keywords, location, page: 0, done: false, empty: 0 })),
+      places.map((location) => ({
+        keywords,
+        location,
+        // Where you live comes first: that is where the jobs you can take are listed.
+        away: home !== null && placeOf(location, home) !== "home",
+        page: 0,
+        done: false,
+        empty: 0,
+      })),
     );
   const save = () =>
     options.save?.(() => ({
@@ -265,20 +324,28 @@ export async function linkedin(
       full,
       spent: Date.now() - started,
     }));
-  // The listing gets a bit over half the time; the rest reads the postings themselves.
-  const listing = () => Date.now() - started <= budget * 0.55;
-  while (listing() && open.some((item) => !item.done)) {
-    for (const item of open) {
-      if (item.done) continue;
-      if (!listing()) break;
+
+  // The listing gets half the time at most; the rest reads the postings themselves.
+  const listingEnds = started + budget * 0.5;
+  const busy = new Set<(typeof open)[number]>();
+  /** Page by page across every search, so a short budget covers them all. */
+  const nextSearch = () =>
+    open
+      .filter((item) => !item.done && !busy.has(item))
+      .sort((a, b) => a.page + (a.away ? 3 : 0) - (b.page + (b.away ? 3 : 0)))[0];
+  let failed = false;
+  const list = async () => {
+    for (let item = nextSearch(); item; item = nextSearch()) {
+      if (Date.now() > listingEnds) return;
+      busy.add(item);
       report(
-        ((Date.now() - started) / (budget * 0.55)) * 0.55,
+        Math.min(0.5, ((Date.now() - started) / budget) * 0.9),
         `Searching LinkedIn, ${cards.size} listings so far`,
       );
       const params = new URLSearchParams({
         keywords: item.keywords,
         location: item.location,
-        f_TPR: `r${maxAgeDays * 86_400}`,
+        f_TPR: `r${Math.ceil(maxAgeDays * 86_400)}`,
         sortBy: "DD",
         start: String(item.page * 10),
       });
@@ -287,24 +354,28 @@ export async function linkedin(
         `https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?${params}`,
       );
       const found = html ? parseCards(html) : [];
-      const fresh = found.filter((card) => !cards.has(card.id));
-      for (const card of fresh) cards.set(card.id, card);
-      // A page that failed, or that other searches already covered, says little about the next
-      // one. A page that came back with nothing is the end; so are three useless ones in a row.
+      // Newest first, so pages of jobs seen by earlier scans mean the new ones are over.
+      const fresh = found.filter(
+        (card) => !cards.has(card.id) && !known.has(`linkedin:${card.id}`),
+      );
+      for (const card of found) if (!cards.has(card.id)) cards.set(card.id, card);
+      if (html === null) failed = true;
       item.empty = fresh.length ? 0 : item.empty + 1;
       item.page += 1;
-      if ((html !== null && !found.length) || item.empty >= 3 || item.page >= MOST_PAGES)
+      if (
+        (html !== null && !found.length) ||
+        item.empty >= 2 ||
+        item.page >= (item.away ? MOST_PAGES_AWAY : MOST_PAGES)
+      )
         item.done = true;
+      busy.delete(item);
       save();
     }
-  }
-  const exclude = settings.jobs.exclude.map((word) => word.trim().toLowerCase()).filter(Boolean);
+  };
+  await Promise.all(Array.from({ length: http.lanes }, list));
+
   const queue = [...cards.values()]
     .filter((card) => !known.has(`linkedin:${card.id}`))
-    .filter(
-      (card) =>
-        ROLE.test(card.title) && !exclude.some((word) => card.title.toLowerCase().includes(word)),
-    )
     .sort((a, b) => titleRank(b.title, settings) - titleRank(a.title, settings));
   const found = (card: Card, description: string): Found => ({
     source: "linkedin",
@@ -318,45 +389,204 @@ export async function linkedin(
     postedAt: card.date,
     salary: null,
   });
-  // The best titles are read in full while time lasts. The rest still count: a listing has the
-  // title, company, place and date, which is enough to score it and open it on LinkedIn.
-  const result: Found[] = [];
+  // The title and the place already rule most of them out. Those are not opened, only remembered.
+  const { ruledOut, worth } = Object.groupBy(queue, (card) =>
+    whyNot(found(card, ""), settings, home, options.cv ?? "") ? "ruledOut" : "worth",
+  ) as { ruledOut?: Card[]; worth?: Card[] };
+  const result = (ruledOut ?? []).map((card) => found(card, ""));
+  const opening = (worth ?? []).slice(0, MOST_READ);
   let read = 0;
-  const readFrom = (Date.now() - started) / budget;
-  const opening = Math.min(queue.length, MOST_READ);
-  for (const [index, card] of queue.entries()) {
-    // Whichever ends first: the postings or the time for them.
-    const share = Math.max(
-      index / opening,
-      ((Date.now() - started) / budget - readFrom) / Math.max(0.01, 1 - readFrom),
+  await pool(opening, http.lanes, async (card, index) => {
+    report(
+      0.5 + 0.5 * (index / opening.length),
+      `Reading LinkedIn postings, ${index + 1} of ${opening.length}`,
     );
-    if (index < opening)
-      report(
-        Math.min(1, 0.55 + 0.45 * share),
-        `Reading LinkedIn postings, ${index + 1} of ${opening}`,
-      );
-    let description = full[card.id] ?? "";
-    if (!description && !http.out && index < opening) {
+    if (!full[card.id] && !http.out) {
       const html = await http.get(
         `https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/${card.id}`,
       );
-      description = htmlToText((await textOf(html ?? "", ".show-more-less-html__markup"))[0] ?? "");
-      if (description) full[card.id] = description;
+      const text = htmlToText((await textOf(html ?? "", ".show-more-less-html__markup"))[0] ?? "");
+      if (text) full[card.id] = text;
       save();
     }
-    if (description) read += 1;
-    result.push(
-      found(
-        card,
-        description ||
-          `${card.title} at ${card.company}, ${card.location}. Only the listing was read; the full posting is on LinkedIn.`,
-      ),
-    );
-  }
+    const description = full[card.id];
+    // Not opened in time: left alone, and the next scan finds it again.
+    if (!description) return;
+    read += 1;
+    result.push(found(card, description));
+  });
+  const left = (worth?.length ?? 0) - read;
   console.log(
-    `[herald] LinkedIn: ${cards.size} listings from ${terms.length} searches, ${queue.length} worth a look, read ${read} in full in ${Math.round((Date.now() - started) / 60_000)} min`,
+    `[herald] LinkedIn: ${cards.size} listings from ${terms.length} searches, ${ruledOut?.length ?? 0} ruled out by title or place, read ${read} of ${worth?.length ?? 0} in ${Math.round((Date.now() - started) / 1000)} s`,
   );
-  return result;
+  return {
+    jobs: result,
+    complete: !failed && left === 0 && open.every((item) => item.done),
+  };
+}
+
+// Y Combinator: startups with their team size, batch and the equity they offer. Their own job
+// pages say it all; the list of companies hiring now comes from a public copy of the directory.
+
+const YC = "https://www.ycombinator.com";
+const YC_DIRECTORY = "https://yc-oss.github.io/api/companies/hiring.json";
+/** Companies looked at per scan. YC starts refusing after about sixty quick pages. */
+const YC_COMPANIES = 24;
+const YC_POSTINGS = 16;
+
+interface YcJob {
+  id: number;
+  title: string;
+  url: string;
+  location: string;
+  role?: string;
+  salaryRange?: string;
+  equityRange?: string;
+  companyName: string;
+  companyBatchName?: string;
+  createdAt?: string;
+  lastActive?: string | null;
+  description?: string;
+}
+
+interface YcCompany {
+  slug: string;
+  name: string;
+  team_size: number | null;
+  regions: string[];
+  launched_at: number;
+}
+
+/** "3 months", "about 18 hours", "over 2 years" as milliseconds. */
+export function ageOf(text: string | null | undefined): number | null {
+  const [, count, unit] =
+    text?.match(/(\d+|an?|half an)\s+(minute|hour|day|week|month|year)/i) ?? [];
+  if (!unit) return null;
+  const each = { minute: 1 / 1440, hour: 1 / 24, day: 1, week: 7, month: 30, year: 365 };
+  return (Number(count) || 1) * each[unit.toLowerCase() as keyof typeof each] * DAY_MS;
+}
+
+/** The data a YC page is built from. */
+async function ycPage<T>(path: string): Promise<T> {
+  const html = await get(`${YC}${path}`);
+  const data = html.match(/data-page="([^"]+)"/)?.[1];
+  if (!data) throw new Error("www.ycombinator.com changed its pages");
+  return (JSON.parse(htmlToText(data)) as { props: T }).props;
+}
+
+/**
+ * The startup step reads YC's lists of engineering jobs and its newest companies; the small
+ * company step reads the ones with up to fifty people. A different handful of companies every
+ * day, so all of them come round.
+ */
+export async function yc(
+  settings: Settings,
+  known: Set<string>,
+  maxAgeDays: number,
+): Promise<Found[]> {
+  const { startups, small } = settings.jobs;
+  if (!startups && !small) return [];
+  const home = homeOf(settings.profile.contact.location);
+  const listed = new Map<number, YcJob>();
+  let refused = false;
+  const collect = async (path: string) => {
+    if (refused) return;
+    const props = await ycPage<{ jobPostings?: YcJob[] }>(path).catch((error: unknown) => {
+      if (String(error).endsWith(" 429")) refused = true;
+      else throw error;
+    });
+    for (const job of props?.jobPostings ?? []) listed.set(job.id, job);
+  };
+  if (startups)
+    await pool(["/jobs/role/software-engineer/remote", "/jobs/role/software-engineer"], 2, collect);
+  const directory = JSON.parse(await get(YC_DIRECTORY, "application/json")) as YcCompany[];
+  const companies = directory
+    .filter((company) =>
+      company.regions.some(
+        (region) =>
+          region === "Fully Remote" || (home !== null && placeOf(region, home) === "home"),
+      ),
+    )
+    .filter((company) => startups || (company.team_size ?? Infinity) <= SMALL)
+    .sort((a, b) => b.launched_at - a.launched_at);
+  const day = Math.floor(Date.now() / DAY_MS);
+  // The newest ones every time, then the others by turns.
+  const newest = startups ? companies.slice(0, YC_COMPANIES / 3) : [];
+  const others = companies.slice(newest.length);
+  const turn = YC_COMPANIES - newest.length;
+  const from = others.length ? (day * turn) % others.length : 0;
+  const chosen = [...newest, ...others.slice(from), ...others.slice(0, from)].slice(
+    0,
+    YC_COMPANIES,
+  );
+  await pool(chosen, 3, async (company) => {
+    // A company that took its page down is no reason to lose the others.
+    await collect(`/companies/${company.slug}/jobs`).catch(() => {});
+    await pause(250);
+  });
+
+  const worth = [...listed.values()]
+    .map((job): { job: YcJob; found: Found; age: number } => {
+      // YC keeps openings up for years; what counts is when the company last worked on it.
+      const age = Math.min(ageOf(job.lastActive) ?? Infinity, ageOf(job.createdAt) ?? Infinity);
+      return {
+        job,
+        age,
+        found: {
+          source: "yc",
+          externalId: String(job.id),
+          title: job.title,
+          company: job.companyName,
+          location: job.location,
+          remote: /remote/i.test(job.location),
+          url: new URL(job.url, YC).href,
+          description: "",
+          postedAt: Number.isFinite(age) ? Date.now() - age : null,
+          salary: job.salaryRange || null,
+        },
+      };
+    })
+    .filter(({ found, age }) => !known.has(`yc:${found.externalId}`) && age <= maxAgeDays * DAY_MS)
+    .filter(({ found }) => relevance(found, settings) > 0 && !whyNot(found, settings, home, ""))
+    .slice(0, YC_POSTINGS);
+  const opened = await pool(worth, 3, async ({ found }) => {
+    if (refused) return null;
+    const props = await ycPage<{
+      job: YcJob;
+      company: {
+        team_size?: number | string | null;
+        one_liner?: string;
+        long_description?: string;
+      };
+    }>(new URL(found.url).pathname).catch((error: unknown) => {
+      if (String(error).endsWith(" 429")) refused = true;
+      return null;
+    });
+    await pause(250);
+    if (!props) return null;
+    const { job, company } = props;
+    const equity = job.equityRange?.trim() || null;
+    return {
+      ...found,
+      description: [
+        `${job.companyName} (YC ${job.companyBatchName ?? ""}). ${company.long_description || company.one_liner || ""}`.trim(),
+        [job.salaryRange && `Salary: ${job.salaryRange}`, equity && `Equity: ${equity}`]
+          .filter(Boolean)
+          .join("\n"),
+        job.description ?? "",
+      ]
+        .filter(Boolean)
+        .join("\n\n"),
+      tags: {
+        startup: true,
+        people: Number(company.team_size) || null,
+        batch: job.companyBatchName || null,
+        ...(equity ? { equity: true, equityText: equity } : {}),
+        by: "site",
+      },
+    } satisfies Found;
+  });
+  return opened.filter((item) => item !== null);
 }
 
 // Hacker News "Who is hiring?": the monthly thread, where many posts say "email us".
@@ -510,11 +740,19 @@ async function himalayas(
       ? job.pubDate * (job.pubDate < 1e12 ? 1000 : 1)
       : Date.parse(job.pubDate) || 0;
   const found = new Map<string, Found>();
-  for (const query of settings.jobs.queries) {
+  const home = homeOf(settings.profile.contact.location);
+  // Himalayas knows who may apply from where, so only jobs open to your country are asked for.
+  const places = home ? [`&country=${home.code}`, "&worldwide=true"] : [""];
+  const queries = [
+    ...settings.jobs.queries,
+    ...(settings.jobs.startups ? ["founding engineer"] : []),
+  ];
+  const asks = queries.flatMap((query) => places.map((place) => ({ query, place })));
+  await pool(asks, 3, async ({ query, place }) => {
     for (let page = 1; page <= 5; page += 1) {
       const data = JSON.parse(
         await get(
-          `https://himalayas.app/jobs/api/search?q=${encodeURIComponent(query)}&sort=recent&page=${page}`,
+          `https://himalayas.app/jobs/api/search?q=${encodeURIComponent(query)}&sort=recent&page=${page}${place}`,
           "application/json",
         ),
       ) as { jobs: HimalayasJob[] };
@@ -538,9 +776,9 @@ async function himalayas(
         });
       }
       if (data.jobs.length < 20 || data.jobs.every((job) => time(job) < since)) break;
-      await pause(500);
+      await pause(400);
     }
-  }
+  });
   return [...found.values()];
 }
 
@@ -778,13 +1016,10 @@ export type Fetcher = (
   settings: Settings,
   known: Set<string>,
   maxAgeDays: number,
-  /** How far along, 0 to 1. Only slow sources say. */
-  report?: (part: number, step: string) => void,
 ) => Promise<Found[]>;
 
-/** The sources that list openings. Hiring posts on LinkedIn are read apart, see hiring.ts. */
+/** The boards. LinkedIn, its jobs and its hiring posts, is read apart, through the browser. */
 export const FETCHERS: Partial<Record<JobSource, Fetcher>> = {
-  linkedin,
   hn: (_settings, known) => hackerNews(known),
   remotive: (settings, known) => remotive(settings, known),
   remoteok: (_settings, known) => remoteOk(known),
@@ -794,6 +1029,7 @@ export const FETCHERS: Partial<Record<JobSource, Fetcher>> = {
   workingnomads: (_settings, known, days) => workingNomads(known, days),
   getonbrd: getOnBoard,
   arbeitnow: (_settings, known) => arbeitnow(known),
+  yc,
 };
 
 export const TECH =
@@ -801,7 +1037,7 @@ export const TECH =
 
 /** Titles of software roles; anything else (sales, recruiting, design) is skipped early. */
 export const ROLE =
-  /engineer|engenheir|developer|desenvolvedor|programador|architect|arquitet|lead|founding|cto|scientist|cientista|sre|devops|programmer|tech|ml|ai\b|ia\b/i;
+  /engineer|engenheir|\beng\b|developer|desenvolv|programador|architect|arquitet|\btech(nical)? lead|\bfounding\b|\bcto\b|scientist|cientista|\bsre\b|devops|\bswe\b|\bfde\b|programmer|full[- ]?stack|back[- ]?end|member of technical staff|\b(ml|ai|ia)\b/i;
 
 function titleRank(title: string, settings: Settings): number {
   const lower = title.toLowerCase();
@@ -837,19 +1073,19 @@ export function relevance(found: Found, settings: Settings): number {
 }
 
 /**
- * Which openings Claude reads this time. LinkedIn is where most of them are, but its listings are
- * short and rank low beside the full texts of other boards, so half the places are kept for it.
- * Places one side does not need go to the other.
+ * Why Claude need not read this one, or null when it should: it cannot be done from where you
+ * live, or it is another line of work. Most of what the boards return falls here.
  */
-export function shortlist<T extends { found: Pick<Found, "source"> }>(
-  ranked: T[],
-  most: number,
-): T[] {
-  const own = ranked.filter((item) => item.found.source === "linkedin");
-  const others = ranked.filter((item) => item.found.source !== "linkedin");
-  const places = Math.max(Math.ceil(most / 2), most - others.length);
-  const chosen = own.slice(0, places);
-  return [...chosen, ...others.slice(0, most - chosen.length)];
+export function whyNot(
+  found: Pick<Found, "title" | "location" | "description" | "source">,
+  { jobs }: Settings,
+  home: Home | null,
+  cv: string,
+): string | null {
+  const wanted = [...jobs.queries, ...(found.source === "linkedin" ? jobs.searches : [])].join(" ");
+  if (reachOf(found, home, jobs.remoteOnly) === "no")
+    return found.location ? `Not open to where you live: ${found.location}` : "Not open to where you live"; // prettier-ignore
+  return offField(found.title, wanted, cv);
 }
 
 export function toJob(found: Found): Job {
@@ -877,6 +1113,8 @@ export function toJob(found: Found): Job {
     message: null,
     poster: found.poster ?? null,
     how: found.how ?? null,
+    tags: { ...tagsFrom(found), ...found.tags },
+    form: formIn(`${found.how ?? ""}\n${found.description}`),
     flags: [],
     sentAt: null,
     error: null,

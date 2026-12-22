@@ -11,7 +11,16 @@ import {
   ThumbsUp,
 } from "lucide-react";
 import { useState } from "react";
-import type { DraftStatus, Job, JobStatus, PostImage, PrivacyFlag, Snapshot } from "@core/types.ts";
+import {
+  REPLY_LABEL,
+  type DraftStatus,
+  type Job,
+  type JobStatus,
+  type PostImage,
+  type PrivacyFlag,
+  type ReplyKind,
+  type Snapshot,
+} from "@core/types.ts";
 import type { SaveState } from "../lib/hooks.ts";
 import { Avatar } from "./bits.tsx";
 import { cx, Pill } from "./kit.tsx";
@@ -47,12 +56,27 @@ const JOB: Record<
   failed: { label: "Failed", tone: "bad" },
 };
 
-export function JobStatusPill({ job }: { job: Pick<Job, "status" | "strider"> }) {
+export const STAGE_TONE: Record<ReplyKind, "quiet" | "accent" | "warn" | "bad" | "good"> = {
+  received: "quiet",
+  reply: "accent",
+  interview: "good",
+  test: "warn",
+  offer: "good",
+  rejected: "bad",
+  closed: "quiet",
+};
+
+/** Where a job is: on its way out, or, once you applied, what they said. */
+export function JobStatusPill({ job }: { job: Pick<Job, "status" | "strider" | "stage"> }) {
   const item = JOB[job.status];
+  const applied = job.status === "sent" || job.status === "applied";
   return (
-    <Pill tone={item.tone}>
-      {job.status === "sent" && job.strider ? "Applied on Strider" : item.label}
-    </Pill>
+    <>
+      <Pill tone={item.tone}>
+        {job.status === "sent" && job.strider ? "Applied on Strider" : item.label}
+      </Pill>
+      {applied && job.stage && <Pill tone={STAGE_TONE[job.stage]}>{REPLY_LABEL[job.stage]}</Pill>}
+    </>
   );
 }
 

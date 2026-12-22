@@ -112,6 +112,21 @@ function readCards(selector: string): RawCard[] {
   });
 }
 
+const CONNECTIONS = "https://www.linkedin.com/mynetwork/invite-connect/connections/";
+
+/** Runs in the page. A person has a link around the photo and one around the name. */
+function readPeople(): { name: string; url: string }[] {
+  return [...document.querySelectorAll<HTMLAnchorElement>('main a[href*="/in/"]')].flatMap(
+    (link) => {
+      const name = link.innerText
+        .split("\n")
+        .map((line) => line.trim())
+        .find(Boolean);
+      return name ? [{ name, url: link.href.replace(/[?#].*$/, "") }] : [];
+    },
+  );
+}
+
 const pause = (min: number, max: number) =>
   new Promise((resolve) => setTimeout(resolve, min + Math.random() * (max - min)));
 
@@ -126,6 +141,8 @@ export interface Reader {
    * LinkedIn answers those for articles, newsletters, topics and posts, not for companies.
    */
   visit(url: string): Promise<{ status: number; text: string } | null>;
+  /** Your connections, the latest first. Opens your own list and nobody's profile. */
+  connections(): Promise<{ name: string; url: string }[]>;
   /** Scrolls through a page of posts until there are enough, no more, or no time. */
   posts(
     url: string,
@@ -514,6 +531,7 @@ export class Browsers {
         get: (url) => this.fetchInside(tab, url, "include"),
         visit: (url) => this.fetchInside(tab, url, "omit"),
         posts: (url, options) => this.scrollPosts(tab, url, options),
+        connections: () => this.listConnections(tab),
       });
     });
   }
@@ -599,12 +617,22 @@ export class Browsers {
     return { context: opened.promise, users: 0, close: done.resolve };
   }
 
+  /** Tabs on their way to LinkedIn. Several requests start at once and need only one page load. */
+  private readonly arriving = new WeakMap<Page, Promise<unknown>>();
+
   private async fetchInside(page: Page, url: string, credentials: "include" | "omit") {
-    if (!page.url().startsWith("https://www.linkedin.com/"))
-      await page.goto("https://www.linkedin.com/jobs/", {
-        waitUntil: "domcontentloaded",
-        timeout: 45_000,
-      });
+    if (!page.url().startsWith("https://www.linkedin.com/")) {
+      const opening =
+        this.arriving.get(page) ??
+        page
+          .goto("https://www.linkedin.com/jobs/", {
+            waitUntil: "domcontentloaded",
+            timeout: 45_000,
+          })
+          .finally(() => this.arriving.delete(page));
+      this.arriving.set(page, opening);
+      await opening;
+    }
     return page
       .evaluate(
         async ({ address, credentials }) => {
@@ -619,6 +647,33 @@ export class Browsers {
         { address: url, credentials },
       )
       .catch(() => null);
+  }
+
+  private async listConnections(page: Page): Promise<{ name: string; url: string }[]> {
+    await page.goto(CONNECTIONS, { waitUntil: "domcontentloaded", timeout: 45_000 });
+    if (SIGNED_OUT.test(page.url())) {
+      this.signedIn = false;
+      throw new BrowserError("LinkedIn asked to sign in again. Sign in from Settings → Browser.");
+    }
+    const person = page.locator('main a[href*="/in/"]');
+    await person
+      .first()
+      .waitFor({ state: "attached", timeout: 20_000 })
+      .catch(() => {
+        throw new BrowserError("LinkedIn did not show your connections");
+      });
+    const found = new Map<string, { name: string; url: string }>();
+    // The latest are on the first screens; a few scrolls cover a busy day.
+    for (let screen = 0; screen < 4; screen += 1) {
+      await pause(1200, 2000);
+      for (const one of await page.evaluate(readPeople))
+        if (!found.has(one.url)) found.set(one.url, one);
+      await page.evaluate(() => {
+        const main = document.querySelector("main#workspace") ?? document.scrollingElement;
+        if (main) main.scrollTop = main.scrollHeight;
+      });
+    }
+    return [...found.values()];
   }
 
   private async scrollPosts(
@@ -657,12 +712,12 @@ export class Browsers {
         for (const raw of await page.evaluate(readCards, CARD)) cards.set(raw.key, raw);
         onCount?.(cards.size);
         still = cards.size > before ? 0 : still + 1;
-        if (cards.size >= most || still >= 3 || Date.now() > until) break;
+        if (cards.size >= most || still >= 2 || Date.now() > until) break;
         await page.evaluate(() => {
           const main = document.querySelector("main#workspace") ?? document.scrollingElement;
           if (main) main.scrollTop = main.scrollHeight;
         });
-        await pause(1800, 3000);
+        await pause(1500, 2400);
       }
       collectLinks(await page.content(), links);
       await Promise.race([Promise.allSettled(arriving), pause(5000, 5000)]);

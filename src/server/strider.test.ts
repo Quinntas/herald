@@ -170,7 +170,11 @@ beforeEach(async () => {
     },
     google: {
       session: async () => ({ email: "me@example.com" }),
-      send: async (message: { subject: string; text: string }) => void mail.push(message),
+      canRead: async () => false,
+      send: async (message: { subject: string; text: string }) => {
+        mail.push(message);
+        return { threadId: "t-1" };
+      },
     },
     llm: {
       mode: "cli",

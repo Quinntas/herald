@@ -627,7 +627,7 @@ function Connections({ snapshot }: { snapshot: Snapshot }) {
           state={google.connected ? "good" : "quiet"}
           detail={
             google.connected
-              ? `Sending as ${google.email ?? "you"}. Published posts and their images are kept in a Herald folder in your Drive.`
+              ? `Sending as ${google.email ?? "you"}. Published posts and their images are kept in a Herald folder in your Drive.${google.canRead ? " Reads replies to your applications." : " Reconnect and allow reading to have replies update your applications."}`
               : google.configured
                 ? "Not connected. Sending applications and draft alerts needs it."
                 : "Needs a Google Cloud OAuth client first. Five minutes, once."

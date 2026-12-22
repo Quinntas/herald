@@ -32,10 +32,10 @@ function linksIn(text: string, askedOnly: boolean): string[] {
  * It may still be a short link or a LinkedIn posting, which lead on to the company's form.
  */
 export function applyAddress(
-  job: Pick<Job, "source" | "url" | "how" | "form" | "strider" | "easyApply">,
+  job: Pick<Job, "source" | "url" | "how" | "form" | "strider" | "easyApply" | "applyPage">,
   description: string,
 ): string | null {
-  if (job.strider) return null;
+  if (job.strider || job.applyPage === "email") return null;
   if (job.form) return job.form.url;
   const said = [...linksIn(job.how ?? "", false), ...linksIn(description, true)];
   const known = said.find((url) => formIn(url));
@@ -44,6 +44,15 @@ export function applyAddress(
   const own = formAddress(job.url);
   return "url" in own ? own.url : null;
 }
+
+/**
+ * The opening's own page, when `job.url` is only someone's post about it on LinkedIn. Null when
+ * the post is all there is.
+ */
+export const openingPage = (job: Job, description: string): string | null =>
+  job.source === "linkedin-posts"
+    ? (job.form?.url ?? applyAddress({ ...job, applyPage: undefined }, description))
+    : null;
 
 /** What LinkedIn's page of one posting says about applying. It has other postings' data too. */
 export function applyOnLinkedIn(html: string, id: string): { url: string } | "easy" | null {

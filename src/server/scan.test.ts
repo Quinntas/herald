@@ -154,7 +154,7 @@ const listing = (
   publication_date: new Date(now - DAY).toISOString(),
 });
 
-function scanner(ask: (prompt: string) => unknown) {
+function scanner(ask: (prompt: string) => unknown, more: object = {}) {
   const prompts: string[] = [];
   const tasks = new Tasks({
     store,
@@ -169,6 +169,7 @@ function scanner(ask: (prompt: string) => unknown) {
         return ask(prompt);
       },
     },
+    ...more,
   } as unknown as ConstructorParameters<typeof Tasks>[0]);
   return { tasks, prompts };
 }
@@ -294,4 +295,38 @@ test("titles that only look like software are not read", () => {
     "Founding AI",
   ])
     expect(ROLE.test(title)).toBe(true);
+});
+
+test("a hiring post's link is followed once, to find where to send the application", async () => {
+  const post = (id: string, how: string | null, more = {}) =>
+    store.saveJob(
+      { id, source: "linkedin-posts", url: `https://www.linkedin.com/feed/update/${id}`, title: "Engineer", company: "Acme", status: "drafted", emails: [], flags: [], foundAt: now, how, ...more } as unknown as Parameters<Store["saveJob"]>[0], // prettier-ignore
+      "We are hiring",
+    );
+  await post("mail", "Apply at https://lnkd.in/mail");
+  await post("gone", "Apply at https://lnkd.in/gone");
+  await post("busy", "Apply at https://lnkd.in/busy");
+  await post("comment", "Comment ENGINEER");
+  await post("known", "Apply at https://lnkd.in/known", { emails: ["ana@acme.com"] });
+  const followed: string[] = [];
+  const { tasks } = scanner(() => ({}), {
+    followLink: async (address: string) => {
+      followed.push(address.slice(-4));
+      if (address.endsWith("busy")) throw new Error("503");
+      if (address.endsWith("gone")) return null;
+      return { url: "https://acme.com/1", title: "Engineer", company: "Acme", text: "Send your CV to jobs@acme.com", emails: ["jobs@acme.com"], how: "Send your CV to jobs@acme.com", form: false }; // prettier-ignore
+    },
+  });
+  await tasks.readApplyLinks();
+  expect(followed.sort()).toEqual(["busy", "gone", "mail"]);
+  const mail = await store.job("mail");
+  expect(mail?.job).toMatchObject({
+    status: "drafted",
+    emails: ["jobs@acme.com"],
+    applyPage: "email",
+    form: { url: "https://acme.com/1" },
+  });
+  expect(mail?.description).toContain("We are hiring\n\nSend your CV");
+  await tasks.readApplyLinks();
+  expect(followed).toHaveLength(4);
 });

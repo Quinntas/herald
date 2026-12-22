@@ -7,6 +7,7 @@ import { applyAddress } from "../core/apply.ts";
 import { formIn } from "../core/tags.ts";
 import { REPLY_KINDS, STYLE_NAMES, type Card, type Job, type Settings } from "../core/types.ts";
 import { companyPage, EasyApplyOnly } from "./apply-link.ts";
+import { readApplyPage } from "./apply-page.ts";
 import { Auth, AuthError, type AuthState } from "./auth.ts";
 import { BrowserError, type Browsers } from "./browser.ts";
 import { sessionFromLiAt, type SessionCookie } from "./firefox.ts";
@@ -745,13 +746,23 @@ export function createApp(options: AppOptions) {
           z.union([z.object({ jobId: id }), z.object({ address: text(2000) })]),
         );
         filler.mustBeFree();
-        await filler.start(
-          "jobId" in input
-            ? { url: await formOf(input.jobId), jobId: input.jobId }
-            : { url: await companyPage(input.address, readLinkedIn), jobId: null },
-        );
+        const jobId = "jobId" in input ? input.jobId : null;
+        const url = await ("jobId" in input
+          ? formOf(input.jobId)
+          : companyPage(input.address, readLinkedIn));
+        // Where the page only takes emails, there is no form to open a window for. One that cannot
+        // be read this way is read in the window.
+        const page = await readApplyPage(url).catch(() => null);
+        if (page?.emails.length && !page.form) await filler.startEmail(page, jobId);
+        else {
+          const form = page?.onward ? await companyPage(page.onward, readLinkedIn) : url;
+          await filler.start({ url: form, jobId });
+        }
         return ok();
       }
+      case "POST /api/fill/email":
+        filler.switchToEmail((await body(request, z.object({ step: z.number().int() }))).step);
+        return ok();
       case "POST /api/fill/answers": {
         const input = await body(
           request,

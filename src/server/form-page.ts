@@ -29,6 +29,8 @@ export interface RawForm {
   text: string;
   alerts: string[];
   lang: string;
+  /** The whole page, behind any window over it: its words and the addresses it links to. */
+  whole: { text: string; mail: { href: string; label: string }[] };
 }
 
 /** Runs in the page, so everything it uses is inside. `stamp` starts each ref. */
@@ -354,6 +356,8 @@ export function readForm(stamp: string): RawForm {
   for (const item of scope) {
     if (used.has(item) || !visible(item)) continue;
     const link = item instanceof HTMLAnchorElement;
+    // It would open a mail program, not the form.
+    if (link && /^mailto:/i.test(item.href)) continue;
     const sends = (item as HTMLButtonElement).type === "submit" && Boolean((item as Box).form);
     if (!item.matches("button,input[type=submit],input[type=button],a[href],[role=button]")) continue; // prettier-ignore
     if ((item as HTMLButtonElement).disabled) continue;
@@ -378,5 +382,15 @@ export function readForm(stamp: string): RawForm {
       .filter((text) => text.length > 3 && text.length < 300)
       .slice(0, 6),
     lang: document.documentElement.lang,
+    whole: {
+      text: (document.body?.innerText ?? "").slice(0, 60_000),
+      mail: all
+        .filter((item) => item instanceof HTMLAnchorElement && /^mailto:/i.test(item.href))
+        .slice(0, 60)
+        .map((item) => ({
+          href: (item as HTMLAnchorElement).href,
+          label: squeeze(item.textContent),
+        })),
+    },
   };
 }

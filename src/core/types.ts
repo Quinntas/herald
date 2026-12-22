@@ -331,6 +331,10 @@ export interface FillSession {
   pressed: string[];
   /** Goes up with each new picture of the page. 0: none yet. */
   picture: number;
+  /** An address the page also takes applications at. */
+  email: string | null;
+  /** It is applied to by email after all: the window is gone, and the job holds the email. */
+  byEmail: boolean;
 }
 
 /** Something you answered yourself on a form, given to Claude the next time it is asked. */
@@ -438,6 +442,8 @@ export interface Job {
   tags?: JobTags;
   /** The application form or page the posting leads to. */
   form?: { name: string; url: string } | null;
+  /** What the page the posting links to takes, once Herald has read it. "email": no form there. */
+  applyPage?: "email" | "form";
   /** On LinkedIn, and only through its own Easy Apply. */
   easyApply?: boolean;
   reminder?: Reminder | null;

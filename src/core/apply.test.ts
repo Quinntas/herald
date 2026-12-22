@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { applyAddress, applyOnLinkedIn, behindShortLink } from "./apply.ts";
+import { applyAddress, applyOnLinkedIn, behindShortLink, openingPage } from "./apply.ts";
 import { formAddress, linkedinJobId } from "./fill.ts";
 import type { Job } from "./types.ts";
 
@@ -26,6 +26,16 @@ test("a post that wants a comment, a message or a follow has no address", () => 
     ["Apply through https://wa.me/5511900000000", ""],
   ])
     expect([how, applyAddress(post({ how }), text ?? "")]).toEqual([how, null]);
+});
+
+test("a post about an opening opens the opening, and has no form when it takes emails", () => {
+  const how = "Apply at https://lnkd.in/eAbCdEf";
+  expect(openingPage(post({ how }), "")).toBe("https://lnkd.in/eAbCdEf");
+  const read = post({ how: "Send your CV", form: { name: "acme.com", url: "https://acme.com/1" }, applyPage: "email" }); // prettier-ignore
+  expect(openingPage(read, "")).toBe("https://acme.com/1");
+  expect(applyAddress(read, "")).toBeNull();
+  expect(openingPage(post({ how: "Message Ana" }), "")).toBeNull();
+  expect(openingPage({ source: "linkedin", url: "https://acme.com" } as Job, "")).toBeNull();
 });
 
 test("a listing leads to its own page, unless it only takes Easy Apply", () => {

@@ -1,7 +1,7 @@
 import { applyOnLinkedIn, behindShortLink, isShortLink } from "../core/apply.ts";
 import { formAddress, linkedinJobId } from "../core/fill.ts";
 import type { Browsers } from "./browser.ts";
-import { TaskError } from "./tasks.ts";
+import { TaskError } from "./errors.ts";
 
 /** The posting takes LinkedIn's own form and no other. */
 export class EasyApplyOnly extends TaskError {}

@@ -15,6 +15,7 @@ export const TASK_LABEL: Record<TaskName, { running: string; idle: string }> = {
   mail: { running: "Reading replies in Gmail", idle: "Reply check" },
   connections: { running: "Looking at your connections", idle: "Connection check" },
   tags: { running: "Tagging jobs", idle: "Job tags" },
+  ssi: { running: "Reading your LinkedIn activity", idle: "SSI estimate" },
   activity: { running: "Reading your recent work", idle: "Work reading" },
 };
 

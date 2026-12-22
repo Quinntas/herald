@@ -11,7 +11,13 @@ A personal assistant for your LinkedIn presence and job search. It runs on your 
 - **Strider invitations, every 4 hours.** If you are on [Strider](https://www.onstrider.com), Herald looks for new invitations, puts them in Jobs with a score and the deadline, and fills in the form from your CV, showing the reason for each answer. What the CV does not say (on-call, US hours, years with a tool it never names) is left to you, and your own answers are kept for the next form that asks. You get an email with the deadline, and one more when it is close. You approve, and Herald sends exactly what you saw; it never sends a form with a required question open.
 - **Gmail and Drive.** Draft alerts and applications go out from your Gmail. Published posts and their images are archived in a Herald folder in your Drive, and Drive turns Word CVs into PDFs.
 
-The Inbox shows how you are keeping up with posting and commenting, which is what LinkedIn's Social Selling Index rewards, with a link to your score. Every scan and draft shows a progress bar with what it is doing.
+The Inbox shows how you are keeping up with posting and commenting, which is what LinkedIn's Social Selling Index rewards, and **estimates your SSI score**, which LinkedIn has shown only to Sales Navigator accounts since September 2026.
+
+- LinkedIn [says what feeds each of the four parts](https://www.linkedin.com/help/sales-navigator/answer/a105145), but never published the weights. Herald's weights are its own, set to agree with the few real scores people have published. So it is an estimate, shown with the range it probably falls in, and it can be off by more.
+- **Read my LinkedIn** opens your own profile, connections, sent invitations and activity in Herald's Firefox, and nobody else's profile. After the first time it repeats every week.
+- **Improve it** asks for what Herald cannot read, such as how many people you search for in a week. A real score you once saw helps most: Herald starts from it, and trusts it less as it gets older.
+
+Every scan and draft shows a progress bar with what it is doing.
 
 ## Run it
 

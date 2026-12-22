@@ -17,6 +17,8 @@ import {
   type SessionCookie,
 } from "./firefox.ts";
 import { collectLinks, toPosts, type FeedPost, type PostLinks, type RawCard } from "./hiring.ts";
+import { WINDOW_DAYS } from "../core/ssi.ts";
+import { cardDays, commentedDays, connectedAt, type RawPages, type RawProfile } from "./ssi.ts";
 import { StriderSignedOut, type StriderCall } from "./strider.ts";
 
 /**
@@ -127,6 +129,27 @@ function readPeople(): { name: string; url: string }[] {
   );
 }
 
+const SENT = "https://www.linkedin.com/mynetwork/invitation-manager/sent/";
+
+/** Runs in the page. Sections load as you scroll, so it is read again until they stop coming. */
+function readProfile(): RawProfile {
+  const main = document.querySelector("main");
+  return {
+    headings: [...document.querySelectorAll<HTMLElement>("main h2")].map((title) =>
+      title.innerText.trim(),
+    ),
+    text: main?.innerText ?? "",
+    photo: Boolean(main?.querySelector('img[src*="profile-displayphoto"]')),
+    banner: Boolean(main?.querySelector('img[src*="displaybackgroundimage"]')),
+  };
+}
+
+const scrollDown = (page: Page) =>
+  page.evaluate(() => {
+    const main = document.querySelector("main#workspace") ?? document.scrollingElement;
+    if (main) main.scrollTop = main.scrollHeight;
+  });
+
 const pause = (min: number, max: number) =>
   new Promise((resolve) => setTimeout(resolve, min + Math.random() * (max - min)));
 
@@ -143,6 +166,8 @@ export interface Reader {
   visit(url: string): Promise<{ status: number; text: string } | null>;
   /** Your connections, the latest first. Opens your own list and nobody's profile. */
   connections(): Promise<{ name: string; url: string }[]>;
+  /** Your own profile, connections, sent invitations and activity, for the SSI estimate. */
+  mine(report: (done: number, step: string) => void): Promise<RawPages>;
   /** Scrolls through a page of posts until there are enough, no more, or no time. */
   posts(
     url: string,
@@ -532,6 +557,7 @@ export class Browsers {
         visit: (url) => this.fetchInside(tab, url, "omit"),
         posts: (url, options) => this.scrollPosts(tab, url, options),
         connections: () => this.listConnections(tab),
+        mine: (report) => this.readMine(tab, report),
       });
     });
   }
@@ -674,6 +700,95 @@ export class Browsers {
       });
     }
     return [...found.values()];
+  }
+
+  private async openMine(page: Page, url: string, ready: string) {
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+    if (SIGNED_OUT.test(page.url())) {
+      this.signedIn = false;
+      throw new BrowserError("LinkedIn asked to sign in again. Sign in from Settings → Browser.");
+    }
+    return page
+      .locator(ready)
+      .first()
+      .waitFor({ state: "attached", timeout: 20_000 })
+      .then(() => true)
+      .catch(() => false);
+  }
+
+  /** One page after another, at the pace of someone looking at their own profile. */
+  private async readMine(
+    page: Page,
+    report: (done: number, step: string) => void,
+  ): Promise<RawPages> {
+    report(5, "Opening your profile");
+    if (!(await this.openMine(page, "https://www.linkedin.com/in/me/", "main h2")))
+      throw new BrowserError("LinkedIn did not show your profile");
+    let profile = await page.evaluate(readProfile);
+    for (let screen = 0, still = 0; screen < 10 && still < 2; screen += 1) {
+      await scrollDown(page);
+      await pause(1500, 2400);
+      const next = await page.evaluate(readProfile);
+      still = next.headings.length > profile.headings.length ? 0 : still + 1;
+      profile = next;
+    }
+    // A page that stopped halfway would say you have no experience or skills.
+    if (!profile.headings.some((title) => /^(Experience|Education|Skills)/.test(title)))
+      throw new BrowserError("LinkedIn showed only part of your profile. Try again later");
+    const me = page
+      .url()
+      .replace(/[?#].*$/, "")
+      .replace(/\/$/, "");
+
+    report(25, "Counting your connections");
+    await this.openMine(page, CONNECTIONS, 'main a[href*="/in/"]');
+    const text = () => page.locator("main").first().innerText();
+    const since = Date.now() - WINDOW_DAYS * 86_400_000;
+    let connections = await text();
+    for (let screen = 0, still = 0; screen < 15 && still < 2; screen += 1) {
+      if ((connectedAt(connections).at(-1) ?? Infinity) < since) break;
+      await scrollDown(page);
+      await pause(1200, 2000);
+      const next = await text();
+      still = next.length > connections.length ? 0 : still + 1;
+      connections = next;
+    }
+
+    report(45, "Looking at invitations you sent");
+    await this.openMine(page, SENT, "main");
+    await pause(2500, 3500);
+    const sent = await text();
+
+    const activity = async (tab: string, done: number, step: string, age = cardDays) => {
+      report(done, step);
+      await this.openMine(page, `${me}/recent-activity/${tab}/`, CARD);
+      const cards = new Map<string, string>();
+      for (let screen = 0, still = 0; screen < 8 && still < 2; screen += 1) {
+        await pause(1500, 2400);
+        const seen = await page.evaluate(
+          (selector) =>
+            [...document.querySelectorAll<HTMLElement>(selector)].map(
+              (card) => [card.getAttribute("componentkey") ?? "", card.innerText] as const,
+            ),
+          CARD,
+        );
+        const fresh = seen.filter(([key]) => !cards.has(key));
+        for (const [key, card] of fresh) cards.set(key, card);
+        still = fresh.length ? 0 : still + 1;
+        // The newest come first, so a screen with only old ones is the end of what counts.
+        if (fresh.length && fresh.every(([, card]) => (age(card) ?? 0) >= WINDOW_DAYS)) break;
+        await scrollDown(page);
+      }
+      return [...cards.values()];
+    };
+    return {
+      profile,
+      connections,
+      sent,
+      posts: await activity("all", 55, "Reading your posts"),
+      comments: await activity("comments", 70, "Reading your comments", commentedDays),
+      reactions: await activity("reactions", 85, "Reading your reactions"),
+    };
   }
 
   private async scrollPosts(

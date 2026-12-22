@@ -12,6 +12,7 @@ import type {
   TaskName,
   TaskState,
 } from "../core/types.ts";
+import { NO_HABITS, type SsiState } from "../core/ssi.ts";
 import { STYLE_NAMES } from "../core/types.ts";
 import type { Db } from "./db/client.ts";
 import * as t from "./db/schema.ts";
@@ -155,6 +156,7 @@ export const TASKS: TaskName[] = [
   "mail",
   "connections",
   "tags",
+  "ssi",
   "activity",
 ];
 
@@ -273,6 +275,20 @@ export class Store {
 
   async saveSettings(settings: Settings) {
     await this.setMeta("settings", settings);
+    this.changed();
+  }
+
+  async ssi(): Promise<SsiState> {
+    const saved = await this.getMeta<Partial<SsiState>>("ssi");
+    return {
+      reading: saved?.reading ?? null,
+      habits: { ...NO_HABITS, ...saved?.habits },
+      real: saved?.real ?? null,
+    };
+  }
+
+  async saveSsi(patch: Partial<SsiState>) {
+    await this.setMeta("ssi", { ...(await this.ssi()), ...patch });
     this.changed();
   }
 
@@ -478,7 +494,7 @@ export class Store {
 
   async snapshot(): Promise<Snapshot> {
     const { db } = this;
-    const [settings, posts, engagements, jobs, runs, connections] = await Promise.all([
+    const [settings, posts, engagements, jobs, runs, connections, ssi] = await Promise.all([
       this.settings(),
       db.select().from(t.posts).orderBy(desc(t.posts.createdAt)).limit(120),
       db.select().from(t.engagements).orderBy(desc(t.engagements.createdAt)).limit(80),
@@ -496,6 +512,7 @@ export class Store {
         .limit(800),
       db.select().from(t.runs).orderBy(desc(t.runs.startedAt)).limit(60),
       this.connections(),
+      this.ssi(),
     ]);
     return {
       settings,
@@ -505,6 +522,7 @@ export class Store {
       runs: runs.map((row) => row.data),
       tasks: this.tasks(),
       connections,
+      ssi,
     };
   }
 

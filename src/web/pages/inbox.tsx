@@ -4,7 +4,6 @@ import {
   Briefcase,
   CircleCheck,
   Circle,
-  ExternalLink,
   BellRing,
   MailOpen,
   MessageSquareText,
@@ -20,6 +19,7 @@ import { dateTime, Dot, when } from "../ui/bits.tsx";
 import { JobStatusPill, mediaUrl, STAGE_TONE, StatusPill } from "../ui/feed.tsx";
 import { cx, Page, Panel, Pill, Stat } from "../ui/kit.tsx";
 import { Bar, TASK_LABEL, TaskProgress } from "../ui/progress.tsx";
+import { SsiPanel } from "./inbox-ssi.tsx";
 
 const DAY = 86_400_000;
 
@@ -166,6 +166,7 @@ const TASKS: { name: TaskName; to: string }[] = [
   { name: "strider", to: "/jobs" },
   { name: "mail", to: "/jobs?view=applied" },
   { name: "connections", to: "/jobs" },
+  { name: "ssi", to: "/" },
 ];
 
 /**
@@ -203,19 +204,7 @@ function Rhythm({ snapshot, now }: { snapshot: Snapshot; now: number }) {
   const has = (items: { status: DraftStatus }[], ...statuses: DraftStatus[]) =>
     items.some((item) => statuses.includes(item.status));
   return (
-    <Panel
-      title="LinkedIn rhythm"
-      aside={
-        <a
-          href="https://www.linkedin.com/sales/ssi"
-          target="_blank"
-          rel="noreferrer"
-          className="inline-flex items-center gap-1.5 text-accent-ink hover:underline"
-        >
-          Your SSI score <ExternalLink className="size-3.5" />
-        </a>
-      }
-    >
+    <Panel title="LinkedIn rhythm">
       <ul className="-my-1 divide-y">
         {rows.map(({ name, label, to, icon: Icon, every, items }) => {
           const task = tasks[name];
@@ -485,6 +474,7 @@ export function Inbox() {
         </div>
 
         <div className="min-w-0 space-y-6 self-start">
+          <SsiPanel snapshot={snapshot} now={now} />
           <Rhythm snapshot={snapshot} now={now} />
           <Panel title="Coming up">
             {scheduled.length === 0 ? (

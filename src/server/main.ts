@@ -55,7 +55,14 @@ const browsers = new Browsers();
 const tasks = new Tasks({ store, llm, linkedin, google, browsers, appUrl });
 // Strider is checked only while signed in there, so signing in or out changes the plan.
 let onStrider = browsers.strider.signedIn;
+// Nothing in the browser says whether YC knows you, so what it last said is kept here.
+browsers.yc = (await store.getMeta<typeof browsers.yc>("yc")) ?? browsers.yc;
+let ycSaid = browsers.yc;
 browsers.onChange = () => {
+  if (browsers.yc !== ycSaid) {
+    ycSaid = browsers.yc;
+    void store.setMeta("yc", ycSaid).catch(() => {});
+  }
   if (browsers.strider.signedIn === onStrider) return store.changed();
   onStrider = browsers.strider.signedIn;
   void tasks.plan().catch(() => store.changed());
@@ -115,6 +122,11 @@ store.connections = async () => {
       checkedAt: browsers.strider.checkedAt,
       open: browsers.signingIn === "strider",
       firefoxSession: inFirefox().strider,
+    },
+    yc: {
+      signedIn: browsers.yc.signedIn === true,
+      checkedAt: browsers.yc.checkedAt,
+      open: browsers.signingIn === "yc",
     },
     t3: {
       found: t3Found(t3Path),

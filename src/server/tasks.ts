@@ -122,6 +122,7 @@ import {
   type StriderProfile,
 } from "./strider.ts";
 import { toReading } from "./ssi.ts";
+import { workAtAStartup } from "./waas.ts";
 
 /** Founding roles, startups and small companies hire the most, so Claude reads those first. */
 export function headStart(found: Found, { jobs }: Settings): number {
@@ -131,7 +132,7 @@ export function headStart(found: Found, { jobs }: Settings): number {
 }
 
 /** Postings and hiring posts Claude reads per scan. The rest wait for the next one. */
-const MOST_SCORED = { boards: 150, linkedin: 90 };
+const MOST_SCORED = { boards: 150, linkedin: 90, yc: 60 };
 const MOST_POSTS = 75;
 /** Postings to a request, and requests at the same time. */
 const PER_ASK = 12;
@@ -1572,6 +1573,11 @@ export class Tasks {
     // LinkedIn takes its whole time and the boards a few seconds, which the bar should show.
     if (boards.length) progress.expect("boards", 1);
     if (sources.linkedin && onLinkedin) progress.expect("listings", 5);
+    const wantsYc =
+      sources.yc &&
+      (settings.jobs.startups || settings.jobs.small) &&
+      this.deps.browsers.yc.signedIn === true;
+    if (wantsYc) progress.expect("yc", 2);
     if (wantsPosts && onLinkedin) progress.expect("posts", 4);
     const counts = { all: 0, linkedin: 0 };
     const oldest = Date.now() - maxAgeDays * DAY;
@@ -1610,10 +1616,32 @@ export class Tasks {
       windows(await store.getMeta<Covered>("linkedinCovered"), scanKey(settings), maxAgeDays),
     );
     const complete = { jobs: false, posts: false };
+    const wantsLinkedin = onLinkedin && (sources.linkedin || wantsPosts);
+    // Asked before anything holds the browser open, since from then on it repeats what it knew.
+    const session = wantsLinkedin
+      ? this.deps.browsers.checkSession().catch(() => false)
+      : Promise.resolve(false);
+    const readYc = async () => {
+      if (!wantsYc) return;
+      await session;
+      const found = await kept(checkpoint, "yc-directory", () =>
+        this.deps.browsers.askYc((site) =>
+          workAtAStartup(site, settings, scan.known, maxAgeDays, (part, step) =>
+            progress.read("yc", part, step),
+          ),
+        ),
+      ).catch((error: unknown) => {
+        // YC's public pages, read with the other boards, still bring some of them.
+        errors.push(`Work at a Startup: ${errorText(error)}`);
+        return [] as Found[];
+      });
+      progress.read("yc", 1);
+      await this.matchJobs(scan, take(found), "yc");
+    };
     const readLinkedin = async () => {
-      if (!onLinkedin || (!sources.linkedin && !wantsPosts)) return;
+      if (!wantsLinkedin) return;
       progress.say("Opening LinkedIn");
-      const signedIn = await this.deps.browsers.checkSession().catch(() => false);
+      const signedIn = await session;
       await Promise.all([
         (async () => {
           if (!sources.linkedin) return;
@@ -1644,7 +1672,7 @@ export class Tasks {
       ]);
     };
     try {
-      await Promise.all([readBoards(), readLinkedin()]);
+      await Promise.all([readBoards(), readYc(), readLinkedin()]);
     } finally {
       progress.stop();
     }
@@ -1693,7 +1721,11 @@ export class Tasks {
    * Turns down what cannot be a match, and has Claude score the rest, several groups at a time.
    * Runs once for each part of a scan, with the roles the other parts brought in mind.
    */
-  private async matchJobs(scan: Scan, all: Found[], part: "boards" | "linkedin" | "web-posts") {
+  private async matchJobs(
+    scan: Scan,
+    all: Found[],
+    part: "boards" | "yc" | "linkedin" | "web-posts",
+  ) {
     const { store, llm } = this.deps;
     const { settings, checkpoint, errors, progress } = scan;
     // The same role often shows up on several boards. Keep the copy with an email, else the first.
@@ -1728,7 +1760,7 @@ export class Tasks {
     promising.sort((a, b) => b.rank - a.rank);
     // The choice is kept, so a scan that goes on scores what is left of it and no more.
     const picked = await kept(checkpoint, `picked-${part}`, async () => {
-      const most = part === "linkedin" ? MOST_SCORED.linkedin : MOST_SCORED.boards;
+      const most = MOST_SCORED[part === "web-posts" ? "boards" : part];
       const ids = promising.slice(0, most).map(({ found }) => idOf(found));
       return { ids, waiting: promising.length - ids.length };
     });

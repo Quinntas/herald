@@ -20,6 +20,7 @@ import { collectLinks, toPosts, type FeedPost, type PostLinks, type RawCard } fr
 import { WINDOW_DAYS } from "../core/ssi.ts";
 import { cardDays, commentedDays, connectedAt, type RawPages, type RawProfile } from "./ssi.ts";
 import { StriderSignedOut, type StriderCall } from "./strider.ts";
+import { YcError, YcSignedOut, type YcSite } from "./waas.ts";
 
 /**
  * Two browsers, both Firefox (Playwright's build; `bunx playwright install firefox`):
@@ -29,7 +30,8 @@ import { StriderSignedOut, type StriderCall } from "./strider.ts";
  *   everyday Firefox, pasted in Settings, or signed into by hand. Herald uses it to post a
  *   comment you approved when the API refuses, and to read job listings and hiring posts during a
  *   job scan. It can hold a Strider session too, to read your invitations and send the forms you
- *   approved. It never stores your password.
+ *   approved, and a Work at a Startup one, to read Y Combinator's job directory. It never stores
+ *   your password.
  *
  * HERALD_BROWSER=chromium switches both to Chromium (BROWSER_CHANNEL=msedge or chrome to use an
  * installed one).
@@ -60,14 +62,18 @@ export class BrowserError extends Error {
 }
 
 /** The sites Herald's Firefox can be signed in to. Their sessions come and go apart. */
-export type Site = "linkedin" | "strider";
+export type Site = "linkedin" | "strider" | "yc";
 const COOKIES: Record<Site, RegExp> = {
   linkedin: /(^|\.)linkedin\.com$/,
   strider: /(^|\.)onstrider\.com$/,
+  yc: /(^|\.)(ycombinator|workatastartup)\.com$/,
 };
+const YC = "https://www.workatastartup.com/";
+const YC_DIRECTORY = `${YC}companies`;
 const SIGN_IN: Record<Site, string> = {
   linkedin: "https://www.linkedin.com/login",
   strider: "https://app.onstrider.com/login",
+  yc: `https://account.ycombinator.com/?continue=${encodeURIComponent(YC_DIRECTORY)}`,
 };
 const STRIDER = "https://app.onstrider.com/";
 
@@ -76,6 +82,25 @@ interface Clerk {
   loaded?: boolean;
   session?: { getToken(options: { template: string }): Promise<string | null> } | null;
 }
+
+/** What a Work at a Startup page is built from, as far as Herald looks. */
+interface YcPage {
+  nav?: { paths?: { logout?: string | null }; currentUser?: object | null };
+  profile?: object | null;
+  /** Only on the directory. */
+  rawAppliedTo?: unknown;
+}
+
+/** Null while the page is not there, or is not one of theirs. */
+const ycPage = (page: Page): Promise<YcPage | null> =>
+  page
+    .evaluate(() => {
+      const data = document.querySelector("[data-page]")?.getAttribute("data-page");
+      return data ? (JSON.parse(data) as { props: YcPage }).props : null;
+    })
+    .catch(() => null);
+const ycKnows = (page: YcPage | null) =>
+  Boolean(page && (page.nav?.paths?.logout || page.nav?.currentUser || page.profile));
 
 const CARD = '[role="listitem"][componentkey^="update-card-focus"]';
 
@@ -261,6 +286,8 @@ export class Browsers {
     signedIn: null,
     checkedAt: null,
   };
+  /** Its cookies look the same signed in or out, so this is what the site last said. */
+  yc: { signedIn: boolean | null; checkedAt: number | null } = { signedIn: null, checkedAt: null };
   onChange: () => void = () => {};
 
   /** Draws HTML to a PNG. The browser stays warm for a minute, for a batch of redraws. */
@@ -355,6 +382,7 @@ export class Browsers {
     if (!existsSync(PROFILE)) {
       this.signedIn = false;
       this.strider.signedIn = false;
+      this.yc = { signedIn: false, checkedAt: null };
       return false;
     }
     // Do not wait minutes for a scan to end just to learn what it already knows.
@@ -402,7 +430,7 @@ export class Browsers {
   }
 
   /** The session from your everyday Firefox on this computer, when it is signed in. */
-  async useFirefoxSession(site: Site = "linkedin"): Promise<boolean> {
+  async useFirefoxSession(site: Exclude<Site, "yc"> = "linkedin"): Promise<boolean> {
     if (site === "strider") return this.useStriderSession();
     const cookies = firefoxLinkedInSession();
     if (!cookies) throw new BrowserError("Firefox on this computer is not signed in to LinkedIn");
@@ -473,7 +501,9 @@ export class Browsers {
       throw new BrowserError(
         site === "strider"
           ? "There is no screen here. Strider needs Herald to run on your own computer."
-          : "There is no screen here. Paste the session instead, or run `bun run sync` on your computer.",
+          : site === "yc"
+            ? "There is no screen here. Signing in to YC needs Herald to run on your own computer."
+            : "There is no screen here. Paste the session instead, or run `bun run sync` on your computer.",
       );
     this.signingIn = site;
     this.onChange();
@@ -487,7 +517,9 @@ export class Browsers {
         const done = async () => {
           if (site === "linkedin") return this.hasSession(context).catch(() => false);
           for (const tab of context.pages())
-            if (tab.url().startsWith(STRIDER) && (await this.striderKnows(tab))) return true;
+            if (site === "yc") {
+              if (tab.url().startsWith(YC) && ycKnows(await ycPage(tab))) return true;
+            } else if (tab.url().startsWith(STRIDER) && (await this.striderKnows(tab))) return true;
           return false;
         };
         const until = Date.now() + 10 * 60_000;
@@ -501,7 +533,10 @@ export class Browsers {
           await pause(1500, 1500);
         }
         if (site === "strider") this.sawStrider(ok);
-        else {
+        else if (site === "yc") {
+          if (ok) await this.keepYc(context);
+          this.sawYc(ok);
+        } else {
           this.signedIn = this.profile ? await this.hasSession(context).catch(() => false) : false;
           this.checkedAt = Date.now();
         }
@@ -523,6 +558,7 @@ export class Browsers {
       await context.clearCookies({ domain: COOKIES[site] });
       await this.closeProfile();
       if (site === "strider") this.sawStrider(false);
+      else if (site === "yc") this.sawYc(false);
       else this.signedIn = false;
       this.onChange();
     });
@@ -614,6 +650,99 @@ export class Browsers {
         if (!answer) throw await signedOut();
         return answer;
       });
+    });
+  }
+
+  private sawYc(signedIn: boolean) {
+    this.yc = { signedIn, checkedAt: Date.now() };
+  }
+
+  /**
+   * YC's session lasts until the browser closes, and Herald closes its Firefox after every use.
+   * This keeps it for a month, the way a browser left open would.
+   */
+  private async keepYc(context: BrowserContext) {
+    const cookies = (await context.cookies()).filter(
+      ({ domain, expires }) => COOKIES.yc.test(domain) && expires === -1,
+    );
+    const expires = Math.floor(Date.now() / 1000) + 30 * 86_400;
+    if (cookies.length) await context.addCookies(cookies.map((cookie) => ({ ...cookie, expires })));
+  }
+
+  /** Opens Work at a Startup's directory in this tab. Null when it does not know you. */
+  private async openYc(page: Page): Promise<YcPage | null> {
+    await page.goto(YC_DIRECTORY, { waitUntil: "domcontentloaded", timeout: 45_000 });
+    let shown = await ycPage(page);
+    if (!ycKnows(shown)) {
+      // YC's account can still know you after the job site forgot; it then sends you straight back.
+      await page.goto(SIGN_IN.yc, { waitUntil: "domcontentloaded", timeout: 45_000 });
+      await page
+        .waitForURL((url) => url.href.startsWith(YC), {
+          waitUntil: "domcontentloaded",
+          timeout: 8_000,
+        })
+        .catch(() => {});
+      if (!page.url().startsWith(YC)) return null;
+      shown = await ycPage(page);
+    }
+    return ycKnows(shown) ? shown : null;
+  }
+
+  /**
+   * Lends Work at a Startup's directory as you see it: the page is opened out of sight, and each
+   * request goes out from inside it, the way the page's own do. It only reads.
+   */
+  askYc<T>(work: (site: YcSite) => Promise<T>): Promise<T> {
+    return this.withTab(async (tab, context) => {
+      const page = await this.openYc(tab);
+      this.sawYc(page !== null);
+      if (!page) throw new YcSignedOut("Sign in to Y Combinator again in Settings");
+      try {
+        if (page.rawAppliedTo === undefined)
+          throw new YcError(
+            "Work at a Startup does not show its directory yet. Finish your profile there first",
+          );
+        return await work({
+          applied: page.rawAppliedTo,
+          search: (request) =>
+            tab.evaluate(async (request) => {
+              // The key the page searches with. It is yours and lasts about a day.
+              const { app, key } =
+                (window as { AlgoliaOpts?: { app: string; key: string } }).AlgoliaOpts ?? {};
+              if (!app || !key) return { status: 401, json: null };
+              const response = await fetch(
+                `https://${app.toLowerCase()}-dsn.algolia.net/1/indexes/*/queries`,
+                {
+                  method: "POST",
+                  headers: { "x-algolia-application-id": app, "x-algolia-api-key": key },
+                  body: JSON.stringify({ requests: [request] }),
+                  signal: AbortSignal.timeout(30_000),
+                },
+              );
+              const json: unknown = await response.json().catch(() => null);
+              return { status: response.status, json };
+            }, request),
+          companies: (ids) =>
+            tab.evaluate(async (ids) => {
+              const token = document.querySelector('meta[name="csrf-token"]');
+              const response = await fetch("/companies/fetch", {
+                method: "POST",
+                headers: {
+                  accept: "application/json",
+                  "content-type": "application/json",
+                  "x-requested-with": "XMLHttpRequest",
+                  "x-csrf-token": token?.getAttribute("content") ?? "",
+                },
+                body: JSON.stringify({ ids }),
+                signal: AbortSignal.timeout(30_000),
+              });
+              const json: unknown = await response.json().catch(() => null);
+              return { status: response.status, json };
+            }, ids),
+        });
+      } finally {
+        await this.keepYc(context).catch(() => {});
+      }
     });
   }
 

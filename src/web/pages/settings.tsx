@@ -348,7 +348,7 @@ function Connections({ snapshot }: { snapshot: Snapshot }) {
   const model = useSettings("llm");
   const visible = useSettings("browserVisible");
   const notify = useSettings("notifyByEmail");
-  const { linkedin, google, browser, strider, llm } = snapshot.connections;
+  const { linkedin, google, browser, strider, yc, llm } = snapshot.connections;
   const origin = location.origin;
   const now = useNow();
   const days = linkedin.expiresAt ? Math.round((linkedin.expiresAt - now) / 86_400_000) : null;
@@ -524,7 +524,7 @@ function Connections({ snapshot }: { snapshot: Snapshot }) {
                 <Button
                   size="sm"
                   variant={browser.firefoxSession ? "plain" : "primary"}
-                  disabled={browser.open}
+                  disabled={browser.open || yc.open}
                   onClick={() => void act("browser/signin", {}, "A Firefox window opened")}
                 >
                   <Globe /> Sign in
@@ -593,7 +593,7 @@ function Connections({ snapshot }: { snapshot: Snapshot }) {
                   <Button
                     size="sm"
                     variant={strider.firefoxSession ? "plain" : "primary"}
-                    disabled={strider.open || browser.open}
+                    disabled={strider.open || browser.open || yc.open}
                     onClick={() =>
                       void act("browser/signin", { site: "strider" }, "A Firefox window opened")
                     }
@@ -616,6 +616,55 @@ function Connections({ snapshot }: { snapshot: Snapshot }) {
               Strider has no public way in for programs, and its site asks robots to stay out.
               Herald checks a few times a day and sends only what you approved, but Strider could
               still object to it.
+            </p>
+          </div>
+        </Account>
+
+        <Account
+          name="Y Combinator in Herald's Firefox"
+          state={yc.signedIn ? "good" : "quiet"}
+          detail={
+            yc.open
+              ? "A Firefox window is open. Sign in there; Herald notices when you are done."
+              : yc.signedIn
+                ? `Signed in. Each job scan reads the whole Work at a Startup directory${yc.checkedAt ? `, sign-in seen ${when(yc.checkedAt)}` : ""}.`
+                : "Sign in once with your Work at a Startup account, and each job scan reads every open engineering job there instead of a few companies a day."
+          }
+          actions={
+            yc.signedIn ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => void act("browser/signout", { site: "yc" }, "Signed out")}
+              >
+                <LogOut /> Sign out
+              </Button>
+            ) : (
+              browser.canShow && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={yc.open || strider.open || browser.open}
+                  onClick={() =>
+                    void act("browser/signin", { site: "yc" }, "A Firefox window opened")
+                  }
+                >
+                  <Globe /> Sign in
+                </Button>
+              )
+            )
+          }
+        >
+          <div className="max-w-xl space-y-1.5 text-2xs text-faint">
+            {!yc.signedIn && (
+              <p>
+                If Google refuses to sign you in from this window, use your YC username and
+                password. If YC emails you a link instead, copy it into this window.
+              </p>
+            )}
+            <p>
+              Herald only reads there. It never applies, saves a job or writes to a founder: you do
+              that on Work at a Startup.
             </p>
           </div>
         </Account>

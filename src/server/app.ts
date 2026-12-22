@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import type { SsiHabits, SsiScore } from "../core/ssi.ts";
+import { formAddress } from "../core/fill.ts";
 import { REPLY_KINDS, STYLE_NAMES, type Card, type Settings } from "../core/types.ts";
 import { Auth, AuthError, type AuthState } from "./auth.ts";
 import { BrowserError, type Browsers } from "./browser.ts";
@@ -10,6 +11,7 @@ import { sessionFromLiAt, type SessionCookie } from "./firefox.ts";
 import { photoPath, removePhoto, savePhoto } from "./profile.ts";
 import type { Vault } from "./vault.ts";
 import { ROOT } from "./db/client.ts";
+import type { Filler } from "./filler.ts";
 import { GoogleError, type Google } from "./google.ts";
 import { LinkedInError, type LinkedIn } from "./linkedin.ts";
 import { LlmError } from "./llm.ts";
@@ -43,6 +45,10 @@ const SECURITY: Record<string, string> = {
 
 const password = z.string().min(8, "Use at least 8 characters").max(200);
 const id = z.string().min(1).max(200);
+const fillValues = z.record(
+  z.string().max(40),
+  z.union([z.string().max(20_000), z.array(z.string().max(600)).max(300)]).nullable(),
+);
 const text = (max: number) => z.string().max(max);
 const words = z.array(z.string().trim().min(1).max(200)).max(100);
 
@@ -218,6 +224,7 @@ export interface AppOptions {
   store: Store;
   auth: Auth;
   tasks: Tasks;
+  filler: Filler;
   linkedin: LinkedIn;
   google: Google;
   browsers: Browsers;
@@ -240,7 +247,8 @@ class HttpError extends Error {
 }
 
 export function createApp(options: AppOptions) {
-  const { store, auth, tasks, linkedin, google, browsers, vault, publicHost, setupCode } = options;
+  const { store, auth, tasks, filler, linkedin, google, browsers, vault, publicHost, setupCode } =
+    options;
 
   /** The token `bun run sync` sends. Made on first use; shown in Settings. */
   async function syncToken(rotate = false): Promise<string> {
@@ -704,6 +712,58 @@ export function createApp(options: AppOptions) {
         return ok();
       }
 
+      case "POST /api/fill/start": {
+        const input = await body(
+          request,
+          z.object({ address: text(2000), jobId: id.nullable().default(null) }),
+        );
+        const address = formAddress(input.address);
+        if ("problem" in address) throw new HttpError(address.problem, 400);
+        await filler.start({ url: address.url, jobId: input.jobId });
+        return ok();
+      }
+      case "POST /api/fill/answers": {
+        const input = await body(
+          request,
+          z.object({
+            step: z.number().int(),
+            values: fillValues,
+          }),
+        );
+        await filler.fill(input.step, input.values);
+        return ok();
+      }
+      case "POST /api/fill/press": {
+        const input = await body(
+          request,
+          z.object({ step: z.number().int(), key: z.string().max(40), label: z.string().max(200) }),
+        );
+        filler.press(input.step, input.key, input.label);
+        return ok();
+      }
+      case "POST /api/fill/read": {
+        const input = await body(
+          request,
+          z.object({ step: z.number().int(), values: fillValues.default({}) }),
+        );
+        filler.reread(input.step, input.values);
+        return ok();
+      }
+      case "POST /api/fill/edit":
+        filler.edit((await body(request, z.object({ step: z.number().int() }))).step);
+        return ok();
+      case "POST /api/fill/applied":
+        await filler.finish();
+        return ok();
+      case "POST /api/fill/close":
+        await filler.close();
+        return ok();
+      case "GET /api/fill/picture": {
+        if (!filler.picture) throw new HttpError("No picture", 404);
+        return new Response(filler.picture, {
+          headers: { ...SECURITY, "content-type": "image/jpeg", "cache-control": "no-store" },
+        });
+      }
       case "POST /api/job/remind": {
         const input = await body(
           request,

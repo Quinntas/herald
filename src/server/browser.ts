@@ -39,6 +39,8 @@ const ENGINE: "firefox" | "chromium" =
   process.env.HERALD_BROWSER === "chromium" ? "chromium" : "firefox";
 const LAUNCHER: BrowserType = ENGINE === "firefox" ? firefox : chromium;
 const PROFILE = join(DATA_DIR, ENGINE === "firefox" ? "firefox" : "browser");
+/** Application forms get a profile of their own, so no site they lead to meets your LinkedIn. */
+const FORMS = join(DATA_DIR, "forms");
 const launchOptions =
   ENGINE === "firefox"
     ? { executablePath: process.env.FIREFOX_PATH }
@@ -316,6 +318,16 @@ export class Browsers {
       this.profile = null;
     });
     return this.profile;
+  }
+
+  /** A window to fill in application forms, for you and Herald to use together. */
+  async openForms(): Promise<BrowserContext> {
+    mkdirSync(FORMS, { recursive: true });
+    return LAUNCHER.launchPersistentContext(FORMS, {
+      ...launchOptions,
+      headless: !CAN_SHOW,
+      viewport: CAN_SHOW ? null : { width: 1280, height: 1000 },
+    });
   }
 
   private async closeProfile() {

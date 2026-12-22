@@ -1019,7 +1019,7 @@ export type Fetcher = (
 ) => Promise<Found[]>;
 
 /** The boards. LinkedIn, its jobs and its hiring posts, is read apart, through the browser. */
-export const FETCHERS: Partial<Record<JobSource, Fetcher>> = {
+export const FETCHERS: Partial<Record<Exclude<JobSource, "added">, Fetcher>> = {
   hn: (_settings, known) => hackerNews(known),
   remotive: (settings, known) => remotive(settings, known),
   remoteok: (_settings, known) => remoteOk(known),

@@ -12,6 +12,7 @@ import {
   MailSearch,
   MapPin,
   MessageSquareText,
+  PencilLine,
   Radar,
   RefreshCw,
   Search,
@@ -37,10 +38,11 @@ import {
   type ApplyWay,
   type JobSort,
 } from "@core/openings.ts";
+import { formAddress } from "@core/fill.ts";
 import { siteLabel, siteOf, TAG_LABEL, tagsOf, tagText, type Tag } from "@core/tags.ts";
 import { act, api, report, useSnapshot } from "../lib/data.ts";
 import { flushAll, useAutoGrow, useDraft } from "../lib/hooks.ts";
-import { href, Link, setQuery, useLocation } from "../lib/router.tsx";
+import { href, Link, navigate, setQuery, useLocation } from "../lib/router.tsx";
 import { shortDate, when } from "../ui/bits.tsx";
 import { Tabs } from "../ui/config.tsx";
 import { Flags, JobStatusPill, Saved } from "../ui/feed.tsx";
@@ -58,6 +60,7 @@ import {
   Textarea,
 } from "../ui/kit.tsx";
 import { TaskProgress, WorkProgress } from "../ui/progress.tsx";
+import { FillForm, openForm } from "./fill-form.tsx";
 import { ReminderForm, ReminderNotice, Replies } from "./job-followup.tsx";
 import { JobSettings } from "./jobs-settings.tsx";
 import { StriderFormEditor } from "./strider-form.tsx";
@@ -329,7 +332,7 @@ export function Jobs() {
 
   return (
     <Page
-      fill={query.tab !== "settings"}
+      fill={!query.tab || query.tab === "openings"}
       title="Jobs"
       lead="Openings from LinkedIn and job boards, scored against your profile. The ones with someone to write to get an email or a LinkedIn message, ready for you to review."
       actions={
@@ -363,6 +366,7 @@ export function Jobs() {
       <Tabs
         tabs={[
           { value: "openings", label: "Openings" },
+          { value: "fill", label: "Fill a form", count: snapshot.filling ? 1 : 0 },
           { value: "settings", label: "Settings" },
         ]}
       />
@@ -371,7 +375,7 @@ export function Jobs() {
       <TaskProgress name="strider" />
       <TaskProgress name="mail" />
       <TaskProgress name="tags" />
-      {query.tab === "settings" ? <JobSettings /> : openings}
+      {query.tab === "settings" ? <JobSettings /> : query.tab === "fill" ? <FillForm /> : openings}
     </Page>
   );
 }
@@ -514,6 +518,12 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
     await act(path, body, done);
     setBusy(null);
   };
+  const applyAt = job.form?.url ?? job.url;
+  // LinkedIn's own Easy Apply is left alone, and Strider has its form in Herald already.
+  const canFill =
+    !job.strider &&
+    !["applied", "sent", "dismissed"].includes(job.status) &&
+    "url" in formAddress(applyAt);
   const byEmail = job.emails.length > 0 && job.status !== "dismissed";
   // Anyone can be written to on LinkedIn, so every open job has this one.
   // On Strider it goes through their form.
@@ -603,6 +613,21 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
               onClick={() => window.open(job.form?.url, "_blank", "noopener")}
             >
               <ExternalLink /> Form on {job.form.name}
+            </Button>
+          )}
+          {canFill && (
+            <Button
+              size="sm"
+              disabled={busy !== null}
+              onClick={async () => {
+                if (snapshot.filling?.jobId === job.id)
+                  return navigate(href("/jobs", { tab: "fill" }));
+                setBusy("fill");
+                await openForm(applyAt, job.id);
+                setBusy(null);
+              }}
+            >
+              <PencilLine /> Fill in the form
             </Button>
           )}
           {!job.reminder && job.status !== "dismissed" && (

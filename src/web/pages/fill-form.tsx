@@ -9,10 +9,10 @@ import {
   Send,
   X,
 } from "lucide-react";
-import { useId, useState } from "react";
-import { fillProblem, formAddress, isEmpty } from "@core/fill.ts";
+import { useId, useLayoutEffect, useRef, useState } from "react";
+import { canRedraft, fillProblem, formAddress, isEmpty } from "@core/fill.ts";
 import type { Cv, FillButton, FillField, FillSession, FillValue } from "@core/types.ts";
-import { act, useSnapshot } from "../lib/data.ts";
+import { act, api, report, useSnapshot } from "../lib/data.ts";
 import { useAutoGrow } from "../lib/hooks.ts";
 import { href, navigate } from "../lib/router.tsx";
 import { Button, cx, Dialog, Field, Input, Panel, Pill, Select, Textarea } from "../ui/kit.tsx";
@@ -89,11 +89,16 @@ function Start() {
   );
 }
 
+interface Redraft {
+  value: string | null;
+  why: string;
+}
+
 /** What you typed and have not approved yet, so looking at another page does not lose it. */
 const unsent = new Map<string, Record<string, FillValue>>();
 
 function Session({ session }: { session: FillSession }) {
-  const { settings } = useSnapshot();
+  const { settings, connections } = useSnapshot();
   const look = `${session.id}:${session.step}`;
   const [seen, setSeen] = useState(look);
   const [edits, setEdits] = useState(() => unsent.get(look) ?? {});
@@ -101,14 +106,43 @@ function Session({ session }: { session: FillSession }) {
     setSeen(look);
     setEdits(unsent.get(look) ?? {});
   }
+  /** What Claude said about the answers it wrote again, by question. */
+  const [drafts, setDrafts] = useState<Record<string, Redraft>>({});
+  const [writing, setWriting] = useState<string[]>([]);
+  const redraft = async (key: string, note: string) => {
+    const at = `${look}:${key}`;
+    const now = values[key];
+    setWriting((all) => [...all, at]);
+    try {
+      const draft = await api<Redraft>("fill/redraft", {
+        step,
+        key,
+        now: typeof now === "string" ? now : "",
+        note,
+      });
+      setDrafts((all) => ({ ...all, [at]: draft }));
+      // Others may have been edited meanwhile, so only this one changes.
+      if (draft.value !== null) change(key, draft.value);
+      return draft.value !== null;
+    } catch (error) {
+      report(error);
+      return false;
+    } finally {
+      setWriting((all) => all.filter((item) => item !== at));
+    }
+  };
   const [sending, setSending] = useState<FillButton | null>(null);
   const [busy, setBusy] = useState(false);
   const working = session.phase === "working";
   const { step } = session;
+  const latest = useRef(look);
+  useLayoutEffect(() => {
+    latest.current = look;
+  });
   const change = (key: string, value: FillValue) => {
-    const next = { ...edits, [key]: value };
+    const next = { ...unsent.get(look), [key]: value };
     unsent.set(look, next);
-    setEdits(next);
+    if (latest.current === look) setEdits(next);
   };
   const values = Object.fromEntries(
     session.fields.map((field) => [field.key, field.key in edits ? edits[field.key] : field.value]),
@@ -186,18 +220,28 @@ function Session({ session }: { session: FillSession }) {
                   edited={field.key in edits}
                   cvs={settings.cvs}
                   onChange={(value) => change(field.key, value)}
+                  draft={drafts[`${look}:${field.key}`]}
+                  writing={writing.includes(`${look}:${field.key}`)}
+                  onRedraft={
+                    connections.llm.mode !== "none" && canRedraft(field)
+                      ? (note) => redraft(field.key, note)
+                      : undefined
+                  }
                 />
               ))}
             </ol>
             <div className="mt-4 flex flex-wrap items-center gap-2">
               <Button
                 variant="primary"
-                disabled={busy || wrong.length > 0}
+                disabled={busy || writing.length > 0 || wrong.length > 0}
                 onClick={() => void send("answers", { step, values })}
               >
                 <Check /> Approve and fill in
               </Button>
-              <Button disabled={busy} onClick={() => void send("read", { step, values })}>
+              <Button
+                disabled={busy || writing.length > 0}
+                onClick={() => void send("read", { step, values })}
+              >
                 <RefreshCw /> Read the page again
               </Button>
               <p className="w-full text-13 text-faint">
@@ -419,6 +463,7 @@ const FROM: Record<NonNullable<FillField["from"]>, string> = {
   saved: "You answered this before",
   page: "Already on the page",
   you: "Your answer",
+  redraft: "Written by Claude",
 };
 const NONE = "—";
 
@@ -428,18 +473,33 @@ function Question({
   edited,
   cvs,
   onChange,
+  draft,
+  writing,
+  onRedraft,
 }: {
   field: FillField;
   value: FillValue;
   edited: boolean;
   cvs: Cv[];
   onChange: (value: FillValue) => void;
+  draft: Redraft | undefined;
+  writing: boolean;
+  /** Resolves to whether an answer came back. */
+  onRedraft: ((note: string) => Promise<boolean>) | undefined;
 }) {
   const id = useId();
+  const [note, setNote] = useState("");
+  const written = draft !== undefined && draft.value !== null && draft.value === value;
   const text = typeof value === "string" ? value : "";
   const grow = useAutoGrow(text);
   const problem = edited || !field.problem ? fillProblem(field, value) : field.problem;
-  const from = edited ? (isEmpty(value, field.type) ? null : "you") : field.from;
+  const from = written
+    ? "redraft"
+    : edited
+      ? isEmpty(value, field.type)
+        ? null
+        : "you"
+      : field.from;
   const chosen = Array.isArray(value) ? value : [];
   const pick = (options: { value: string; label: string }[], label = "Choose") => (
     <Select
@@ -533,6 +593,7 @@ function Question({
             id={id}
             ref={grow}
             className="min-h-20 resize-none leading-relaxed"
+            readOnly={writing}
             value={text}
             onChange={(event) => onChange(event.target.value || null)}
           />
@@ -569,7 +630,9 @@ function Question({
             : field.personal && isEmpty(value, field.type)
               ? "Herald does not answer this one for you"
               : ""}
-          {!edited && field.basis && `${from ? ": " : ""}${field.basis}`}
+          {written
+            ? draft.why && `: ${draft.why}`
+            : !edited && field.basis && `${from ? ": " : ""}${field.basis}`}
         </span>
         {field.limit && text && (
           <span className={cx("tab shrink-0", text.length > field.limit && "text-bad")}>
@@ -577,6 +640,37 @@ function Question({
           </span>
         )}
       </div>
+      {onRedraft && (
+        <form
+          className="mt-2 flex flex-wrap items-center gap-2"
+          onSubmit={async (event) => {
+            event.preventDefault();
+            if (!writing && (await onRedraft(note))) setNote("");
+          }}
+        >
+          <Input
+            aria-label={`What to tell Claude about: ${field.label}`}
+            className="h-8 min-w-48 flex-1 text-13"
+            maxLength={1000}
+            placeholder={
+              isEmpty(value)
+                ? "Tell Claude what to say"
+                : "What to change, if anything: shorter, mention…"
+            }
+            value={note}
+            onChange={(event) => setNote(event.target.value)}
+          />
+          <Button type="submit" size="sm" disabled={writing}>
+            <RefreshCw className={cx(writing && "animate-spin")} />
+            {writing ? "Writing…" : isEmpty(value) ? "Write it" : "Redraft"}
+          </Button>
+          {draft && draft.value === null && !writing && (
+            <p role="status" className="w-full text-13 text-warn">
+              Claude needs a few words from you. {draft.why}
+            </p>
+          )}
+        </form>
+      )}
     </li>
   );
 }

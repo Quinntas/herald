@@ -779,6 +779,18 @@ export function createApp(options: AppOptions) {
         filler.reread(input.step, input.values);
         return ok();
       }
+      case "POST /api/fill/redraft": {
+        const input = await body(
+          request,
+          z.object({
+            step: z.number().int(),
+            key: z.string().max(40),
+            now: text(20_000),
+            note: text(1000),
+          }),
+        );
+        return json(await filler.redraft(input.step, input.key, input.now, input.note));
+      }
       case "POST /api/fill/edit":
         filler.edit((await body(request, z.object({ step: z.number().int() }))).step);
         return ok();

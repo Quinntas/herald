@@ -17,7 +17,8 @@ import { Llm } from "./llm.ts";
 import { PHOTO_DIR, photoPath, savePhoto } from "./profile.ts";
 import { Store } from "./store.ts";
 import { defaultT3Path, t3Found } from "./t3.ts";
-import { Tasks, TaskError } from "./tasks.ts";
+import { TaskError } from "./errors.ts";
+import { Tasks } from "./tasks.ts";
 import { Vault } from "./vault.ts";
 
 const { env } = process;

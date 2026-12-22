@@ -1,5 +1,6 @@
 import { Clock, ExternalLink, RefreshCw, Send } from "lucide-react";
-import { useRef } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
+import { isPersonal } from "@core/fill.ts";
 import {
   answered,
   answerProblems,
@@ -15,6 +16,7 @@ import { dateTime, when } from "../ui/bits.tsx";
 import { Flags, Saved } from "../ui/feed.tsx";
 import { Button, cx, Input, Pill, Segmented, Textarea } from "../ui/kit.tsx";
 import { WorkProgress } from "../ui/progress.tsx";
+import { useWriter, WRITE_HINT } from "../ui/write.tsx";
 
 type Answer = Pick<FormAnswer, "value" | "experiences">;
 
@@ -55,13 +57,22 @@ export function StriderFormEditor({
     return ok;
   });
   const answers = form.questions.map((_, index) => draft.value[index] ?? EMPTY_ANSWER);
+  // Two answers can arrive before the page is drawn again.
+  const live = useRef(answers);
+  useLayoutEffect(() => {
+    live.current = answers;
+  });
   const shown = { ...form, answers: answers.map((answer) => ({ ...EMPTY_ANSWER, ...answer })) };
   const problems = answerProblems(shown);
   const problem = formProblem(shown, now);
   const change = (index: number, patch: Partial<Answer>) => {
     touched.current.add(index);
-    draft.set(answers.map((answer, at) => (at === index ? { ...answer, ...patch } : answer)));
+    live.current = live.current.map((answer, at) =>
+      at === index ? { ...answer, ...patch } : answer,
+    );
+    draft.set(live.current);
   };
+  const [writing, setWriting] = useState(0);
   const left = form.deadline === null ? null : form.deadline - now;
 
   return (
@@ -98,10 +109,14 @@ export function StriderFormEditor({
         <WorkProgress title="Filling in the form" step="Reading your CV" usual={45_000} />
       )}
 
+      {!locked && form.questions.some(canWrite) && (
+        <p className="text-13 text-soft">{WRITE_HINT}</p>
+      )}
       <ol className="divide-y border-y">
         {form.questions.map((question, index) => (
           <Question
             key={`${index}:${question.title}`}
+            jobId={job.id}
             number={index + 1}
             question={question}
             answer={answers[index] ?? EMPTY_ANSWER}
@@ -111,6 +126,7 @@ export function StriderFormEditor({
             locked={locked}
             onChange={(patch) => change(index, patch)}
             onBlur={() => void draft.flush()}
+            onWriting={(more) => setWriting((count) => count + more)}
           />
         ))}
       </ol>
@@ -120,7 +136,7 @@ export function StriderFormEditor({
         <div className="flex flex-wrap items-center gap-2 pt-1">
           <Button
             variant="primary"
-            disabled={busy !== null || problem !== null}
+            disabled={busy !== null || writing > 0 || problem !== null}
             onClick={async () => {
               await flushAll();
               onApprove({ questions: form.questions.map((question) => question.title), answers });
@@ -151,9 +167,15 @@ const FROM: Record<NonNullable<FormAnswer["from"]>, string> = {
   cv: "From your CV",
   saved: "You answered this before",
   you: "Your answer",
+  written: "Herald wrote this for you",
 };
 
+/** What is personal is not for Claude. */
+const canWrite = ({ type, title, description }: FormQuestion) =>
+  Boolean(TEXT_LIMIT[type]) && !isPersonal({ label: title, type: "text", hint: description });
+
 function Question({
+  jobId,
   number,
   question,
   answer,
@@ -163,7 +185,9 @@ function Question({
   locked,
   onChange,
   onBlur,
+  onWriting,
 }: {
+  jobId: string;
   number: number;
   question: FormQuestion;
   answer: Answer;
@@ -173,11 +197,20 @@ function Question({
   locked: boolean;
   onChange: (patch: Partial<Answer>) => void;
   onBlur: () => void;
+  onWriting: (change: 1 | -1) => void;
 }) {
   const { value } = answer;
   const id = `strider-question-${number}`;
   const edited = value !== stored.value;
-  const from = edited ? (answered(answer) ? "you" : null) : stored.from;
+  const writer = useWriter({
+    value: typeof value === "string" ? value : "",
+    path: "job/strider/write",
+    body: { id: jobId, index: number - 1, question: question.title },
+    onText: (text) => onChange({ value: text }),
+    onBusy: onWriting,
+  });
+  const yours = answered(answer) ? (writer.wrote ? "written" : "you") : null;
+  const from = edited ? yours : stored.from;
   const limit = TEXT_LIMIT[question.type];
   const grow = useAutoGrow(typeof value === "string" ? value : "");
   return (
@@ -227,7 +260,7 @@ function Question({
               "resize-none leading-relaxed",
               question.type === "long_text" ? "min-h-24" : "min-h-11",
             )}
-            readOnly={locked}
+            readOnly={locked || writer.busy}
             value={value ?? ""}
             aria-invalid={Boolean(problem)}
             onChange={(event) => onChange({ value: event.target.value })}
@@ -235,16 +268,20 @@ function Question({
           />
         )}
       </div>
-      <div className="mt-1.5 flex flex-wrap justify-between gap-x-4 text-13 text-faint">
+      {!locked && writer.note}
+      <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-4 text-13 text-faint">
         <span className="min-w-0">
           {from ? FROM[from] : ""}
-          {!edited && stored.basis && `${from ? ": " : ""}${stored.basis}`}
+          {!edited && !writer.note && stored.basis && `${from ? ": " : ""}${stored.basis}`}
         </span>
-        {limit && typeof value === "string" && value !== "" && (
-          <span className={cx("tab", value.length > limit && "text-bad")}>
-            {value.length} of {limit}
-          </span>
-        )}
+        <span className="ml-auto flex shrink-0 items-center gap-2">
+          {limit && typeof value === "string" && value !== "" && (
+            <span className={cx("tab", value.length > limit && "text-bad")}>
+              {value.length} of {limit}
+            </span>
+          )}
+          {!locked && canWrite(question) && writer.button}
+        </span>
       </div>
       {wantsExperience(question, answer) && (
         <fieldset className="mt-3" disabled={locked}>

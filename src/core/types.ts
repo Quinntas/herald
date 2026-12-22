@@ -230,8 +230,11 @@ export interface FormAnswer {
   /** "yes" or "no", a number, or text, as the question asks. Null: nobody answered it yet. */
   value: string | number | null;
   experiences: ExperienceId[];
-  /** Who answered: Claude from your CV, an answer you gave before, or you. Null with no value. */
-  from: "cv" | "saved" | "you" | null;
+  /**
+   * Who answered: Claude from your CV, an answer you gave before, you, or Claude when you asked it
+   * to write this one. Null with no value.
+   */
+  from: "cv" | "saved" | "you" | "written" | null;
   /** The line of the CV behind it, or why it is left to you. */
   basis: string;
 }
@@ -286,14 +289,22 @@ export interface FillField {
   options: string[];
   limit: number | null;
   value: FillValue;
-  /** Who answered. "page": it was already on the page. */
-  from: "profile" | "cv" | "saved" | "page" | "you" | null;
+  /** Who answered. "page": it was already on the page. "written": Claude, when you asked it to. */
+  from: "profile" | "cv" | "saved" | "page" | "you" | "written" | null;
   basis: string;
   /** Not something to be answered for you: consent, race, health, identity numbers. */
   personal: boolean;
   /** Whether the page holds the answer now. Null: not typed in yet. */
   filled: boolean | null;
   problem: string | null;
+}
+
+/** The answer to one text question, written because you asked. Yours to read before it is used. */
+export interface WrittenAnswer {
+  /** Empty when only you know the answer. */
+  text: string;
+  /** What to check or add, because nothing Herald has settles it. Empty when all of it is known. */
+  check: string;
 }
 
 export interface FillButton {

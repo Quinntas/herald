@@ -123,6 +123,7 @@ let strider: FakeStrider;
 let mail: { subject: string; text: string }[];
 let asked: { system: string; prompt: string }[];
 let draft: object[];
+let written = { text: "", check: "" };
 let sessions: { signedIn: boolean };
 
 /** What Claude gives back: it knows the years, and leaves on-call to the user. */
@@ -180,6 +181,7 @@ beforeEach(async () => {
       mode: "cli",
       ask: async (ask: { system: string; prompt: string }) => {
         asked.push(ask);
+        if (ask.prompt.includes("=== The question")) return written;
         return { score: 82, fit: "Go in production", answers: draft };
       },
     },
@@ -284,6 +286,31 @@ test("a redraft leaves your own answers alone", async () => {
   await tasks.draftStrider(ID);
   expect((await job()).strider.answers[1]).toMatchObject({ value: 7, from: "you" });
   expect(asked.at(-1)?.prompt).not.toContain("Years with Go?");
+});
+
+test("writes a text you ask for, which a redraft leaves alone and the next form does not get", async () => {
+  strider.questions.push({ title: "Any disability?", type: "short_text", required: false, workExperienceRequired: false }); // prettier-ignore
+  await check();
+  written = { text: "I keep a Go ledger running.", check: "Say if you still do" };
+  expect(await tasks.writeStrider(ID, 2, "Anything else?", "go ledger")).toEqual(written);
+  expect(asked.at(-1)?.prompt).toContain("so far\ngo ledger");
+  // It is on the form once you leave it there.
+  expect((await job()).strider.answers[2]?.value).toBeNull();
+  await edit(2, written.text);
+  expect((await job()).strider.answers[2]).toMatchObject({ from: "written", value: written.text });
+
+  const count = asked.length;
+  await expect(tasks.writeStrider(ID, 0, "On-call?", "")).rejects.toThrow("nothing to write");
+  await expect(tasks.writeStrider(ID, 2, "Another?", "")).rejects.toThrow("questions changed");
+  await expect(tasks.writeStrider(ID, 3, "Any disability?", "yes")).rejects.toThrow("yours");
+  expect(asked).toHaveLength(count);
+
+  await tasks.draftStrider(ID);
+  expect((await job()).strider.answers[2]?.value).toBe(written.text);
+  await edit(0, "no");
+  await approve();
+  expect(strider.answers?.[2]?.value).toBe(written.text);
+  expect((await store.settings()).strider.answers).toEqual([{ question: "On-call?", value: "no" }]);
 });
 
 test("an approval counts only for what was on the screen", async () => {

@@ -17,6 +17,7 @@ import { useAutoGrow } from "../lib/hooks.ts";
 import { href, navigate } from "../lib/router.tsx";
 import { Button, cx, Dialog, Field, Input, Panel, Pill, Select, Textarea } from "../ui/kit.tsx";
 import { WorkProgress } from "../ui/progress.tsx";
+import { useWriter, WRITE_HINT } from "../ui/write.tsx";
 
 /** Opens a form and shows it. The same for an address you paste and for a job's own button. */
 export async function openForm(address: string, jobId: string | null) {
@@ -103,10 +104,12 @@ function Session({ session }: { session: FillSession }) {
   }
   const [sending, setSending] = useState<FillButton | null>(null);
   const [busy, setBusy] = useState(false);
+  const [writing, setWriting] = useState(0);
   const working = session.phase === "working";
   const { step } = session;
   const change = (key: string, value: FillValue) => {
-    const next = { ...edits, [key]: value };
+    // From the map: two answers can arrive before the page is drawn again.
+    const next = { ...unsent.get(look), [key]: value };
     unsent.set(look, next);
     setEdits(next);
   };
@@ -177,6 +180,9 @@ function Session({ session }: { session: FillSession }) {
             title="Check the answers"
             aside={left.length ? `${left.length} left to you` : "All answered"}
           >
+            {session.fields.some(canWrite) && (
+              <p className="mb-3 text-13 text-soft">{WRITE_HINT}</p>
+            )}
             <ol className="divide-y border-y">
               {session.fields.map((field) => (
                 <Question
@@ -185,19 +191,24 @@ function Session({ session }: { session: FillSession }) {
                   value={values[field.key] ?? null}
                   edited={field.key in edits}
                   cvs={settings.cvs}
+                  step={step}
                   onChange={(value) => change(field.key, value)}
+                  onWriting={(more) => setWriting((count) => count + more)}
                 />
               ))}
             </ol>
             <div className="mt-4 flex flex-wrap items-center gap-2">
               <Button
                 variant="primary"
-                disabled={busy || wrong.length > 0}
+                disabled={busy || writing > 0 || wrong.length > 0}
                 onClick={() => void send("answers", { step, values })}
               >
                 <Check /> Approve and fill in
               </Button>
-              <Button disabled={busy} onClick={() => void send("read", { step, values })}>
+              <Button
+                disabled={busy || writing > 0}
+                onClick={() => void send("read", { step, values })}
+              >
                 <RefreshCw /> Read the page again
               </Button>
               <p className="w-full text-13 text-faint">
@@ -419,27 +430,44 @@ const FROM: Record<NonNullable<FillField["from"]>, string> = {
   saved: "You answered this before",
   page: "Already on the page",
   you: "Your answer",
+  written: "Herald wrote this for you",
 };
 const NONE = "—";
+
+/** Text to compose. Your name and links are known, and what is personal is not for Claude. */
+const canWrite = ({ type, personal, from }: FillField) =>
+  !personal && (type === "long" || (type === "text" && from !== "profile"));
 
 function Question({
   field,
   value,
   edited,
   cvs,
+  step,
   onChange,
+  onWriting,
 }: {
   field: FillField;
   value: FillValue;
   edited: boolean;
   cvs: Cv[];
+  step: number;
   onChange: (value: FillValue) => void;
+  onWriting: (change: 1 | -1) => void;
 }) {
   const id = useId();
   const text = typeof value === "string" ? value : "";
   const grow = useAutoGrow(text);
   const problem = edited || !field.problem ? fillProblem(field, value) : field.problem;
-  const from = edited ? (isEmpty(value, field.type) ? null : "you") : field.from;
+  const writer = useWriter({
+    value: text,
+    path: "fill/write",
+    body: { step, key: field.key },
+    onText: onChange,
+    onBusy: onWriting,
+  });
+  const yours = isEmpty(value, field.type) ? null : writer.wrote ? "written" : "you";
+  const from = edited ? yours : field.from;
   const chosen = Array.isArray(value) ? value : [];
   const pick = (options: { value: string; label: string }[], label = "Choose") => (
     <Select
@@ -533,6 +561,7 @@ function Question({
             id={id}
             ref={grow}
             className="min-h-20 resize-none leading-relaxed"
+            readOnly={writer.busy}
             value={text}
             onChange={(event) => onChange(event.target.value || null)}
           />
@@ -545,6 +574,7 @@ function Question({
             inputMode={field.type === "number" ? "decimal" : undefined}
             className={field.type === "number" || field.type === "date" ? "w-44" : "max-w-md"}
             autoComplete="off"
+            readOnly={writer.busy}
             value={text}
             onChange={(event) => onChange(event.target.value || null)}
           />
@@ -562,20 +592,24 @@ function Question({
       </div>
       {field.hint && <p className="mt-1 text-13 text-soft">{field.hint}</p>}
       <div className="mt-2">{editor()}</div>
-      <div className="mt-1.5 flex justify-between gap-4 text-13 text-faint">
+      {writer.note}
+      <div className="mt-1.5 flex items-center justify-between gap-4 text-13 text-faint">
         <span className="min-w-0">
           {from
             ? FROM[from]
             : field.personal && isEmpty(value, field.type)
               ? "Herald does not answer this one for you"
               : ""}
-          {!edited && field.basis && `${from ? ": " : ""}${field.basis}`}
+          {!edited && !writer.note && field.basis && `${from ? ": " : ""}${field.basis}`}
         </span>
-        {field.limit && text && (
-          <span className={cx("tab shrink-0", text.length > field.limit && "text-bad")}>
-            {text.length} of {field.limit}
-          </span>
-        )}
+        <span className="flex shrink-0 items-center gap-2">
+          {field.limit && text && (
+            <span className={cx("tab", text.length > field.limit && "text-bad")}>
+              {text.length} of {field.limit}
+            </span>
+          )}
+          {canWrite(field) && writer.button}
+        </span>
       </div>
     </li>
   );

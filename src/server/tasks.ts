@@ -37,15 +37,17 @@ import {
   questionKey,
   sameQuestions,
   TEXT_LIMIT,
+  fitText,
 } from "../core/form.ts";
 import { NOTE_MAX, STYLES } from "../core/types.ts";
 import { collectActivity } from "./activity.ts";
 import { BrowserError, type Browsers, type Reader } from "./browser.ts";
 import { Checkpoint } from "./checkpoint.ts";
 import { CARD_HEIGHT, CARD_WIDTH, cardHtml } from "./cards/index.ts";
-import { CV_DIR, cvText } from "./cv.ts";
+import { CV_DIR, cvText, cvTexts } from "./cv.ts";
 import { DATA_DIR } from "./db/client.ts";
 import { discover, opening } from "./discover.ts";
+import { TaskError } from "./errors.ts";
 import { readDiscussion } from "./discussion.ts";
 import { FollowUps, profileKey } from "./followups.ts";
 import type { Google } from "./google.ts";
@@ -75,6 +77,7 @@ import type { Llm } from "./llm.ts";
 import { LinkedInBusy, type Listed } from "./pages.ts";
 import { limiter, pool } from "./pool.ts";
 import { scanText } from "./privacy.ts";
+import { writeAnswer } from "./writer.ts";
 import { photoDataUri } from "./profile.ts";
 import {
   applicationsPrompt,
@@ -146,10 +149,6 @@ const errorText = (error: unknown): string =>
     : error.cause instanceof Error
       ? errorText(error.cause)
       : error.message;
-
-export class TaskError extends Error {
-  override name = "TaskError";
-}
 
 /** The next time the clock shows `hour`, at least `after` from now. Weekends skipped if asked. */
 export function nextSlot(from: number, hour: number, weekdaysOnly: boolean): number {
@@ -483,12 +482,8 @@ const deadlineText = (deadline: number | null) =>
     ? "no deadline"
     : `answer by ${new Date(deadline).toLocaleString("en-GB", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", timeZoneName: "short" })}`;
 
-/** A text over the limit ends at its last whole sentence, or is left as it is for you to cut. */
-export function fitText(text: string, max: number): string {
-  if (text.length <= max) return text;
-  const cut = text.slice(0, max).match(/^[\s\S]*[.!?](?=\s|$)/)?.[0];
-  return cut && cut.length > max / 2 ? cut : text;
-}
+/** Typed by you or written because you asked: a redraft leaves it alone. */
+const isYours = (answer?: FormAnswer) => answer?.from === "you" || answer?.from === "written";
 
 const COMMENT_KIND: Partial<Record<TaskName, EngageKind>> = {
   "comment-post": "post",
@@ -519,6 +514,8 @@ export class Tasks {
 
   private readonly followUps: FollowUps;
   private readonly people: People;
+  /** The form answers you asked Claude for, to tell them from your own words. */
+  private readonly written = new Set<FormAnswer["value"]>();
   /** A scan just ended and today's People list has room for what it found. */
   private fillPeople = false;
 
@@ -2083,9 +2080,7 @@ export class Tasks {
     only?: "email" | "message",
   ): Promise<number> {
     const { store, llm } = this.deps;
-    const cvs = (
-      await Promise.all(settings.cvs.map(async (cv) => ({ lang: cv.lang, text: await cvText(cv) })))
-    ).filter((cv) => cv.text);
+    const cvs = await cvTexts(settings);
     const openings = (await store.jobsWith("sent", "scheduled", "drafted"))
       .filter((job) => (job.email ?? job.message) && !ids.includes(job.id))
       .sort((a, b) => b.foundAt - a.foundAt)
@@ -2509,12 +2504,8 @@ export class Tasks {
     const start = await store.job(id);
     if (!start?.job.strider) throw new TaskError("That invitation no longer exists");
     const { questions, answers, experiences } = start.job.strider;
-    const open = new Set(
-      questions.flatMap((_, index) => (answers[index]?.from === "you" ? [] : [index])),
-    );
-    const cvs = (
-      await Promise.all(settings.cvs.map(async (cv) => ({ lang: cv.lang, text: await cvText(cv) })))
-    ).filter((cv) => cv.text);
+    const open = new Set(questions.flatMap((_, index) => (isYours(answers[index]) ? [] : [index])));
+    const cvs = await cvTexts(settings);
     const draft = await llm.ask({
       ...formPrompt(settings, cvs, start.job, start.description, { questions, experiences }, open),
       schema: formSchema,
@@ -2529,7 +2520,7 @@ export class Tasks {
     const byNumber = new Map(draft.answers.map((answer) => [answer.number - 1, answer]));
     const filled = questions.map((question, index): FormAnswer => {
       const current = job.strider?.answers[index] ?? EMPTY_ANSWER;
-      if (current.from === "you") return current;
+      if (isYours(current)) return current;
       const answer = byNumber.get(index);
       if (!answer) return EMPTY_ANSWER;
       const why = clip(answer.why.trim(), 400);
@@ -2640,6 +2631,26 @@ export class Tasks {
     await this.fillForm(id, await this.deps.store.settings());
   }
 
+  /** Writes one answer you asked for, from what you typed so far. The form keeps it once you do. */
+  async writeStrider(id: string, index: number, title: string, notes: string) {
+    const { job, form } = await this.mustForm(id);
+    const question = form.questions[index];
+    if (question?.title !== title) throw new TaskError("The questions changed. Look at them again");
+    const limit = TEXT_LIMIT[question.type];
+    if (!limit) throw new TaskError("There is nothing to write here");
+    const answer = await writeAnswer(this.deps, {
+      job,
+      about: (await this.deps.store.job(id))?.description ?? "",
+      question: question.title,
+      hint: question.description,
+      long: question.type === "long_text",
+      limit,
+      notes,
+    });
+    if (answer.text) this.written.add(answer.text);
+    return answer;
+  }
+
   /**
    * Your edits, only the answers you touched, so typing in one never undoes what Claude is writing
    * in another. An answer you changed counts as yours from then on.
@@ -2658,7 +2669,12 @@ export class Tasks {
       answers[index] =
         clean === old.value
           ? { ...old, experiences }
-          : { value: clean, experiences, from: clean === null ? null : "you", basis: "" };
+          : {
+              value: clean,
+              experiences,
+              from: clean === null ? null : this.written.has(clean) ? "written" : "you",
+              basis: "",
+            };
     }
     const next: Job = {
       ...job,

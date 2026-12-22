@@ -100,3 +100,10 @@ export function carryAnswers(
     return at < 0 ? EMPTY_ANSWER : left.splice(at, 1)[0]!.answer;
   });
 }
+
+/** A text over the limit ends at its last whole sentence, or is left as it is for you to cut. */
+export function fitText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const cut = text.slice(0, max).match(/^[\s\S]*[.!?](?=\s|$)/)?.[0];
+  return cut && cut.length > max / 2 ? cut : text;
+}

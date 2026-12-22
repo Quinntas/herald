@@ -84,6 +84,7 @@ let received: Record<string, unknown>[] = [];
 let asked: { system: string; prompt: string }[] = [];
 let statuses: string[][] = [];
 let answers: object[] = [];
+let written = { text: "", check: "" };
 
 beforeAll(async () => {
   folder = mkdtempSync(join(tmpdir(), "herald-filler-"));
@@ -160,6 +161,7 @@ beforeEach(async () => {
       mode: "cli",
       ask: async (ask: { system: string; prompt: string }) => {
         asked.push(ask);
+        if (ask.prompt.includes("=== The question")) return written;
         return { role: "Backend Engineer", company: "Example Pay", answers };
       },
     },
@@ -282,6 +284,46 @@ test("fills in a whole form, one approved step at a time", async () => {
     { source: "added", status: "applied", title: "Backend Engineer", company: "Example Pay" },
   ]);
   expect(filler.state).toBeNull();
+}, 60_000);
+
+test("writes a text you ask for from what you typed, and puts nothing on the page", async () => {
+  await store.saveJob({ id: "remotive:2", title: "Go Engineer", company: "Acme", status: "new", foundAt: 1 } as Job, "We run a ledger in Go"); // prettier-ignore
+  await open("/", "remotive:2");
+  const { step, fields } = await press("Apply now");
+  const keyOf = (label: string) => fields.find((field) => field.label === label)?.key ?? "";
+  const why = "Why did you leave your last job?";
+
+  written = {
+    text: `${"I wanted to work on payments. ".repeat(6)}And this last one never fits in it`,
+    check: "",
+  };
+  const first = await filler.write(step, keyOf(why), "wanted payments");
+  // Cut at a sentence, to what the page takes.
+  expect(first.text).toBe("I wanted to work on payments. ".repeat(6).trim());
+  const { system, prompt } = asked.at(-1)!;
+  expect(prompt).toContain("We run a ledger in Go");
+  expect(prompt).toContain(`${why}`);
+  expect(prompt).toContain("typed in the field so far\nwanted payments");
+  expect(prompt).toContain("Never over 200 characters");
+  expect(system).not.toContain("PRIVATE-ANSWER");
+  expect(shown(await ready())[why]).toBeNull();
+
+  // Only text, only what is not personal, and only on the form you were looking at.
+  const count = asked.length;
+  await expect(filler.write(step, keyOf("Gender"), "")).rejects.toThrow("nothing to write");
+  await expect(filler.write(step, keyOf("Years with Go"), "")).rejects.toThrow("nothing to write");
+  await expect(filler.write(step - 1, keyOf(why), "")).rejects.toThrow("changed");
+  expect(asked).toHaveLength(count);
+
+  // Approved, it goes on the page, but it is not kept as something you said about yourself.
+  const state = await approve({ [why]: first.text, "Years with Go": "6" });
+  expect(state.fields.find((field) => field.label === why)).toMatchObject({
+    from: "written",
+    filled: true,
+  });
+  const kept = (await store.settings()).strider.answers.map((item) => item.question);
+  expect(kept).toContain("Years with Go");
+  expect(kept).not.toContain(why);
 }, 60_000);
 
 test("goes through steps, and asks about questions an answer brings up", async () => {

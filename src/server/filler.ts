@@ -13,14 +13,23 @@ import {
   SAYS_SENT,
   savedAnswer,
 } from "../core/fill.ts";
-import { questionKey } from "../core/form.ts";
-import type { FillField, FillSession, FillValue, Job, Settings } from "../core/types.ts";
-import { CV_DIR, cvText } from "./cv.ts";
+import { fitText, questionKey } from "../core/form.ts";
+import type {
+  FillField,
+  FillSession,
+  FillValue,
+  Job,
+  Settings,
+  WrittenAnswer,
+} from "../core/types.ts";
+import { CV_DIR, cvTexts } from "./cv.ts";
 import { readForm, type RawField } from "./form-page.ts";
 import type { Llm } from "./llm.ts";
 import { fillPrompt, fillSchema } from "./prompts.ts";
 import type { Store } from "./store.ts";
-import { fitText, MOST_ANSWERS, TaskError, type Tasks } from "./tasks.ts";
+import { MOST_ANSWERS, type Tasks } from "./tasks.ts";
+import { TaskError } from "./errors.ts";
+import { writeAnswer } from "./writer.ts";
 
 /**
  * Fills in an application form on any website, in a window of its own that you can see and use at
@@ -105,7 +114,11 @@ const shapeOf = (view: View) =>
   JSON.stringify([view.spots.map(kindOf), view.presses.map((it) => it.label)]);
 
 /** The fields with what you changed in them. */
-const withYours = (fields: FillField[], values: Record<string, FillValue>) =>
+const withYours = (
+  fields: FillField[],
+  values: Record<string, FillValue>,
+  written: Set<FillValue>,
+) =>
   fields.map((field): FillField => {
     const given = values[field.key];
     if (given === undefined) return field;
@@ -114,7 +127,7 @@ const withYours = (fields: FillField[], values: Record<string, FillValue>) =>
     return {
       ...field,
       value,
-      from: value === null ? null : "you",
+      from: value === null ? null : written.has(value) ? "written" : "you",
       basis: "",
       problem: fillProblem(field, value),
     };
@@ -126,6 +139,8 @@ export class Filler {
   private window: Window | null = null;
   /** The posting: the longest text seen on the way to the form. */
   private about = "";
+  /** The answers you asked Claude for, to tell them from your own words. */
+  private written = new Set<FillValue>();
   private busy: Promise<void> = Promise.resolve();
   private closing: Promise<void> = Promise.resolve();
 
@@ -164,6 +179,7 @@ export class Filler {
     if (this.state) throw new TaskError("Another form is open. Finish it or close it first");
     const id = crypto.randomUUID();
     this.about = "";
+    this.written.clear();
     this.state = {
       id,
       step: 0,
@@ -473,21 +489,49 @@ export class Filler {
     return field;
   }
 
+  private async posting({ jobId }: FillSession) {
+    const found = jobId ? await this.deps.store.job(jobId) : null;
+    return [found?.description, this.about].filter(Boolean).join("\n\n");
+  }
+
+  /** Writes one answer you asked for, from what you typed so far. Only you put it on the page. */
+  async write(step: number, key: string, notes: string): Promise<WrittenAnswer> {
+    const state = this.at(step);
+    const field = state.fields.find((item) => item.key === key);
+    if (state.phase !== "answers" || !field || !["text", "long"].includes(field.type))
+      throw new TaskError("There is nothing to write here");
+    const { over } = this.mustWindow();
+    const about = await this.posting(state);
+    const answer = await Promise.race([
+      writeAnswer(this.deps, {
+        job: state,
+        about,
+        question: field.label,
+        hint: field.hint,
+        long: field.type === "long",
+        limit: field.limit,
+        notes,
+      }),
+      over,
+    ]);
+    if (this.state?.id !== state.id || this.state.step !== step)
+      throw new TaskError("The form changed. Look at it again");
+    if (answer.text) this.written.add(answer.text);
+    return answer;
+  }
+
   private async askClaude(open: FillField[], all: FillField[], settings: Settings) {
-    const { store, llm } = this.deps;
+    const { llm } = this.deps;
     const { state } = this;
     if (!state) return;
     const { over } = this.mustWindow();
-    const found = state.jobId ? await store.job(state.jobId) : null;
-    const cvs = (
-      await Promise.all(settings.cvs.map(async (cv) => ({ lang: cv.lang, text: await cvText(cv) })))
-    ).filter((cv) => cv.text);
+    const cvs = await cvTexts(settings);
     const asked = llm.ask({
       ...fillPrompt(
         settings,
         cvs,
         { title: state.title, company: state.company },
-        [found?.description, this.about].filter(Boolean).join("\n\n").slice(0, 9000),
+        (await this.posting(state)).slice(0, 9000),
         open,
       ),
       schema: fillSchema,
@@ -529,7 +573,7 @@ export class Filler {
   }
 
   reread(step: number, values: Record<string, FillValue> = {}) {
-    const fields = withYours(this.at(step).fields, values);
+    const fields = withYours(this.at(step).fields, values, this.written);
     this.work("Reading the page again", () => this.look(fields));
   }
 
@@ -545,7 +589,7 @@ export class Filler {
     if (state.phase !== "answers") throw new TaskError("There is nothing to fill in here");
     const settings = await this.deps.store.settings();
     // What went wrong the last time it was typed in is no reason not to try again.
-    const fields = withYours(state.fields, values).map((field) => ({
+    const fields = withYours(state.fields, values, this.written).map((field) => ({
       ...field,
       problem: fillProblem(field, field.value),
     }));

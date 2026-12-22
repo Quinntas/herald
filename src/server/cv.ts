@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { extractText } from "unpdf";
-import type { Contact, Cv } from "../core/types.ts";
+import type { Contact, Cv, Settings } from "../core/types.ts";
 import { DATA_DIR } from "./db/client.ts";
 import { htmlToText } from "./jobs.ts";
 
@@ -68,6 +68,12 @@ export async function cvText(cv: Cv): Promise<string> {
   }
   texts.set(cv.file, text);
   return text;
+}
+
+/** Every CV that can be read, with its language. */
+export async function cvTexts({ cvs }: Pick<Settings, "cvs">) {
+  const all = cvs.map(async (cv) => ({ lang: cv.lang, text: await cvText(cv) }));
+  return (await Promise.all(all)).filter((cv) => cv.text);
 }
 
 /** Your email, phone and links, as the CV gives them. */

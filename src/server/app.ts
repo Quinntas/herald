@@ -17,7 +17,8 @@ import { LinkedInError, type LinkedIn } from "./linkedin.ts";
 import { LlmError } from "./llm.ts";
 import { TASKS, type Store } from "./store.ts";
 import { StriderError } from "./strider.ts";
-import { MEDIA_DIR, TaskError, type Tasks } from "./tasks.ts";
+import { TaskError } from "./errors.ts";
+import { MEDIA_DIR, type Tasks } from "./tasks.ts";
 
 const DIST = resolve(process.env.HERALD_DIST || join(ROOT, "dist"));
 const MAX_BODY = 12 * 1024 * 1024;
@@ -691,6 +692,13 @@ export function createApp(options: AppOptions) {
         await tasks.updateStrider(input.id, input.changes);
         return ok();
       }
+      case "POST /api/job/strider/write": {
+        const input = await body(
+          request,
+          z.object({ id, index: z.number().int().min(0), question: text(4000), notes: text(4000) }),
+        );
+        return json(await tasks.writeStrider(input.id, input.index, input.question, input.notes));
+      }
       case "POST /api/job/strider/approve": {
         const input = await body(
           request,
@@ -732,6 +740,13 @@ export function createApp(options: AppOptions) {
         );
         await filler.fill(input.step, input.values);
         return ok();
+      }
+      case "POST /api/fill/write": {
+        const input = await body(
+          request,
+          z.object({ step: z.number().int(), key: z.string().max(40), notes: text(20_000) }),
+        );
+        return json(await filler.write(input.step, input.key, input.notes));
       }
       case "POST /api/fill/press": {
         const input = await body(

@@ -15,9 +15,9 @@ const postPage = (late = 0, below = "") => `<!doctype html><body>
     <div id="tools"><button aria-label="Open emoji keyboard">☺</button></div>
   </div>
   <div id="thread">
-    <div><p>Yes, clear checks beat one vague score.</p>
+    <div><p>Good point about the cache.</p>
       <button aria-label="Like">👍</button><button aria-label="Reply" class="reply">1</button></div>
-    <div><p>Well said. Thanks</p>
+    <div><p>Thank you</p>
       <button aria-label="Like">👍</button><button aria-label="Reply" class="reply">💬</button></div>
   </div>
   ${below}
@@ -45,11 +45,11 @@ const postPage = (late = 0, below = "") => `<!doctype html><body>
   });
   for (const reply of document.querySelectorAll(".reply"))
     reply.onclick = () => reply.parentElement.insertAdjacentHTML("beforeend",
-      '<div><div contenteditable="true" role="textbox">Habib Ur Rehman </div><button>Reply</button></div>');
+      '<div><div contenteditable="true" role="textbox">Ana Souza </div><button>Reply</button></div>');
 </script></body>`;
 
 const NEXT_POST = '<div><p>Another post</p><button aria-label="Comment">3</button></div>';
-const TEXT = "Building on Yash's weights question: even fitted weights leave a catch.";
+const TEXT = "A cache needs a rule for when to throw things away, not only a size.";
 
 describe("posting a comment", () => {
   let browser: Browser;

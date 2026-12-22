@@ -53,7 +53,7 @@ function offline() {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
-<title>Plutus · sem conexão</title>
+<title>Herald · sem conexão</title>
 <style>
   :root { color-scheme: dark; --bg: #0a0e0d; --ink: #ecf1ef; --muted: #86908d; --jade: #48dba2; --on-jade: #011c11; }
   @media (prefers-color-scheme: light) {
@@ -82,7 +82,7 @@ function offline() {
     <circle cx="45" cy="47" r="4.5" fill="#43d9a3"/>
   </svg>
   <h1>Sem conexão</h1>
-  <p>O Plutus precisa da internet para mostrar seus dados. Nada fica salvo neste aparelho.</p>
+  <p>O Herald precisa da internet para mostrar seus dados. Nada fica salvo neste aparelho.</p>
   <a href="">Tentar de novo</a>
 </main>
 </body>

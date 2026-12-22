@@ -4,6 +4,7 @@ import {
   Check,
   Copy,
   ExternalLink,
+  Globe,
   Mail,
   MapPin,
   MessageSquareText,
@@ -23,9 +24,18 @@ import {
   type JobMessage,
   type Snapshot,
 } from "@core/types.ts";
+import {
+  applyWay,
+  compareJobs,
+  kindOf,
+  SORTS,
+  type ApplyWay,
+  type JobSort,
+  type OpeningKind,
+} from "@core/openings.ts";
 import { act, api, report, useSnapshot } from "../lib/data.ts";
 import { flushAll, useAutoGrow, useDraft } from "../lib/hooks.ts";
-import { href, Link, navigate, setQuery, useLocation } from "../lib/router.tsx";
+import { href, Link, setQuery, useLocation } from "../lib/router.tsx";
 import { shortDate, when } from "../ui/bits.tsx";
 import { Tabs } from "../ui/config.tsx";
 import { Flags, JobStatusPill, Saved } from "../ui/feed.tsx";
@@ -56,16 +66,27 @@ const VIEWS: Record<View, (job: Job) => boolean> = {
   dismissed: (job) => job.status === "dismissed",
 };
 
-/** Ready-to-send first, then the best matches, then the newest. */
-const rank = (job: Job) =>
-  (job.status === "drafted" || job.status === "failed" ? 1000 : 0) +
-  (reachable(job) ? 30 : 0) +
-  (job.score ?? 0);
+const KINDS: Record<OpeningKind, string> = { listing: "Listings", post: "Posts" };
+const WAYS: Record<ApplyWay, string> = {
+  email: "Email",
+  message: "Message",
+  site: "Website",
+};
+
+/** As wide as its words, so the three share the row without cutting any of them short. */
+const FILTER = "h-8 w-auto min-w-0 flex-auto gap-1 px-2 text-[13px] max-md:text-[13px]";
+
+/** The value in the address when it is one the filter knows. */
+const pick = <T extends string>(known: Record<T, unknown>, value: string | undefined) =>
+  value !== undefined && Object.hasOwn(known, value) ? (value as T) : null;
 
 export function Jobs() {
   const snapshot = useSnapshot();
   const { query } = useLocation();
   const view = (query.view as View | undefined) ?? "review";
+  const kind = pick(KINDS, query.kind);
+  const way = pick(WAYS, query.apply);
+  const sort = pick(SORTS, query.sort) ?? "suggested";
   const [search, setSearch] = useState("");
   const task = snapshot.tasks.jobs;
   const writing = snapshot.tasks.applications;
@@ -75,16 +96,22 @@ export function Jobs() {
     (job) => job.status === "new" && reachable(job) && (job.score ?? 0) >= minScore,
   ).length;
 
-  const list = useMemo(() => {
+  const { list, kinds, ways } = useMemo(() => {
     const words = search.toLowerCase().split(/\s+/).filter(Boolean);
-    return snapshot.jobs
-      .filter(VIEWS[view] ?? VIEWS.review)
-      .filter((job) => {
-        const hay = `${job.title} ${job.company} ${job.location}`.toLowerCase();
-        return words.every((word) => hay.includes(word));
-      })
-      .sort((a, b) => rank(b) - rank(a) || (b.postedAt ?? b.foundAt) - (a.postedAt ?? a.foundAt));
-  }, [snapshot.jobs, view, search]);
+    const shown = snapshot.jobs.filter(VIEWS[view] ?? VIEWS.review).filter((job) => {
+      const hay = `${job.title} ${job.company} ${job.location}`.toLowerCase();
+      return words.every((word) => hay.includes(word));
+    });
+    // Each filter counts what it would show with the other one as it is.
+    const ofKind = shown.filter((job) => !kind || kindOf(job) === kind);
+    const ofWay = shown.filter((job) => !way || applyWay(job) === way);
+    return {
+      list: ofKind.filter((job) => !way || applyWay(job) === way).sort(compareJobs[sort]),
+      kinds: Object.groupBy(ofWay, kindOf),
+      ways: Object.groupBy(ofKind, applyWay),
+    };
+  }, [snapshot.jobs, view, search, kind, way, sort]);
+  const filtered = Boolean(search.trim() || kind || way);
 
   const selected = query.id ? snapshot.jobs.find((job) => job.id === query.id) : undefined;
   const counts = Object.fromEntries(
@@ -135,21 +162,71 @@ export function Jobs() {
               className="pl-9"
             />
           </div>
+          <div className="mb-3 flex gap-2">
+            <Select
+              label="Where it was found"
+              className={cx(FILTER, kind && "border-accent")}
+              value={kind ?? "all"}
+              onChange={(next) => setQuery({ kind: next === "all" ? null : next })}
+              options={[
+                { value: "all", label: "All types" },
+                ...(Object.keys(KINDS) as OpeningKind[]).map((key) => ({
+                  value: key,
+                  label: `${KINDS[key]} (${kinds[key]?.length ?? 0})`,
+                })),
+              ]}
+            />
+            <Select
+              label="How you apply"
+              className={cx(FILTER, way && "border-accent")}
+              value={way ?? "all"}
+              onChange={(next) => setQuery({ apply: next === "all" ? null : next })}
+              options={[
+                { value: "all", label: "Any way" },
+                ...(Object.keys(WAYS) as ApplyWay[]).map((key) => ({
+                  value: key,
+                  label: `${WAYS[key]} (${ways[key]?.length ?? 0})`,
+                })),
+              ]}
+            />
+            <Select
+              label="Sort by"
+              className={FILTER}
+              value={sort}
+              onChange={(next) => setQuery({ sort: next === "suggested" ? null : next })}
+              options={(Object.keys(SORTS) as JobSort[]).map((key) => ({
+                value: key,
+                label: SORTS[key],
+              }))}
+            />
+          </div>
           {list.length === 0 ? (
             <Panel>
-              <Empty icon={<Briefcase />} title={search ? "No matches" : "Nothing here"}>
-                {view === "review"
-                  ? task.next
-                    ? `The next scan runs ${when(task.next)}.`
-                    : "Run a scan to find openings."
-                  : null}
+              <Empty icon={<Briefcase />} title={filtered ? "No matches" : "Nothing here"}>
+                {filtered ? (
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      setSearch("");
+                      setQuery({ kind: null, apply: null });
+                    }}
+                  >
+                    Clear filters
+                  </Button>
+                ) : view === "review" ? (
+                  task.next ? (
+                    `The next scan runs ${when(task.next)}.`
+                  ) : (
+                    "Run a scan to find openings."
+                  )
+                ) : null}
               </Empty>
             </Panel>
           ) : (
             <ul className="lg:overflow-y-auto [scrollbar-width:thin] -m-1 space-y-1.5 p-1 lg:min-h-0 lg:flex-1">
               {list.slice(0, 200).map((job) => (
                 <li key={job.id}>
-                  <JobRow job={job} active={job.id === selected?.id} view={view} />
+                  <JobRow job={job} active={job.id === selected?.id} query={query} />
                 </li>
               ))}
             </ul>
@@ -218,10 +295,27 @@ function Score({ score }: { score: number | null }) {
   );
 }
 
-function JobRow({ job, active, view }: { job: Job; active: boolean; view: View }) {
+const WAY_TAG: Record<ApplyWay, { icon: typeof Mail; label: string }> = {
+  email: { icon: Mail, label: "Email" },
+  message: { icon: MessageSquareText, label: "Message" },
+  site: { icon: Globe, label: "Apply on site" },
+};
+
+function JobRow({
+  job,
+  active,
+  query,
+}: {
+  job: Job;
+  active: boolean;
+  /** Kept in the link, so opening a job leaves the filters as they are. */
+  query: Record<string, string>;
+}) {
+  const way = applyWay(job);
+  const { icon: Icon, label } = WAY_TAG[way];
   return (
     <Link
-      to={href("/jobs", { view: view === "review" ? null : view, id: job.id })}
+      to={href("/jobs", { ...query, id: job.id })}
       className={cx(
         "flex items-start gap-3 rounded-xl border bg-panel px-3.5 py-3 transition-colors duration-75 hover:border-line-strong",
         active && "border-accent ring-1 ring-accent",
@@ -236,14 +330,14 @@ function JobRow({ job, active, view }: { job: Job; active: boolean; view: View }
         </div>
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
           {job.status !== "new" && <JobStatusPill status={job.status} />}
-          {job.emails.length > 0 && job.status === "new" && (
-            <span className="inline-flex items-center gap-1 text-2xs text-accent-ink">
-              <Mail className="size-3" /> Email
-            </span>
-          )}
-          {job.poster && job.status === "new" && (
-            <span className="inline-flex items-center gap-1 text-2xs text-accent-ink">
-              <MessageSquareText className="size-3" /> Message
+          {job.status === "new" && (
+            <span
+              className={cx(
+                "inline-flex items-center gap-1 text-2xs",
+                way === "site" ? "text-soft" : "text-accent-ink",
+              )}
+            >
+              <Icon className="size-3" /> {label}
             </span>
           )}
           <span className="text-2xs text-faint">
@@ -368,7 +462,7 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
               variant="ghost"
               onClick={() => {
                 void act("job/status", { id: job.id, status: "dismissed" }, "Hidden");
-                navigate(href("/jobs"));
+                setQuery({ id: null });
               }}
             >
               <X /> Not for me

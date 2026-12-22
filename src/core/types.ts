@@ -1,0 +1,494 @@
+/**
+ * Everything the web app shows comes in one snapshot of these shapes. The server owns them; the
+ * page reads them from memory, so moving between screens never waits on the network.
+ */
+
+export type PostTopic = "learned" | "built" | "awareness";
+
+/**
+ * A draft moves left to right. `pending` waits for you. `scheduled` is approved and waits for its
+ * time. Only `failed` goes back to you, with the reason.
+ */
+export type DraftStatus = "pending" | "scheduled" | "sending" | "done" | "failed" | "discarded";
+
+export interface PostImage {
+  id: string;
+  alt: string;
+  source: "card" | "upload";
+  width: number;
+  height: number;
+}
+
+/** What the image card says. The server draws it; you can edit the words and redraw. */
+export type Card =
+  | { template: "insight"; kicker: string; title: string; points: string[] }
+  | { template: "code"; kicker: string; title: string; language: string; code: string }
+  | { template: "flow"; kicker: string; title: string; steps: string[] }
+  | {
+      template: "compare";
+      kicker: string;
+      title: string;
+      before: { label: string; value: string };
+      after: { label: string; value: string };
+      note: string;
+    }
+  // One picture per writing style. `lines` are plain strings, so each stays easy to edit:
+  /** "$ command", "+ worked", "! failed", "# comment"; anything else is output. */
+  | { template: "terminal"; kicker: string; title: string; lines: string[] }
+  | { template: "essay"; kicker: string; title: string; deck: string; quote: string }
+  /** `lines` stack into one statement in giant type. */
+  | { template: "poster"; kicker: string; title: string; lines: string[]; note: string }
+  /** "Part: what it does", top to bottom. */
+  | { template: "diagram"; kicker: string; title: string; lines: string[]; note: string }
+  | { template: "sketch"; kicker: string; title: string; lines: string[]; note: string }
+  /** "Label: 42" bars under one big value. */
+  | {
+      template: "stat";
+      kicker: string;
+      title: string;
+      value: string;
+      lines: string[];
+      note: string;
+    }
+  /** Question, answer, question, answer. */
+  | { template: "dialogue"; kicker: string; title: string; lines: string[] };
+
+export type CardTemplate = Card["template"];
+
+/** A style decides three things together: the typeface, how the post is written, and the picture. */
+export type PostStyle =
+  | "signal"
+  | "terminal"
+  | "essay"
+  | "poster"
+  | "blueprint"
+  | "chalk"
+  | "numbers"
+  | "dialogue";
+
+export interface PrivacyFlag {
+  kind: "email" | "phone" | "secret" | "link" | "address" | "term" | "document";
+  match: string;
+  note: string;
+}
+
+export interface SourceRef {
+  id: string;
+  title: string;
+  repo: string | null;
+  url: string | null;
+}
+
+export interface Post {
+  id: string;
+  status: DraftStatus;
+  topic: PostTopic;
+  /** One line for lists: what the post is about. */
+  headline: string;
+  body: string;
+  hashtags: string[];
+  images: PostImage[];
+  card: Card | null;
+  /** Missing on posts drafted before styles existed: signal. */
+  style?: PostStyle;
+  /** The same post as it was in other styles, so switching back costs nothing. */
+  variants?: Partial<Record<PostStyle, PostVariant>>;
+  /** Why this post, in the drafting model's words, so you can judge the angle fast. */
+  angle: string;
+  sources: SourceRef[];
+  flags: PrivacyFlag[];
+  scheduledFor: number | null;
+  doneAt: number | null;
+  url: string | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type PostVariant = Pick<Post, "headline" | "body" | "hashtags" | "images" | "card">;
+
+export interface Reply {
+  author: string;
+  text: string;
+}
+
+export interface Target {
+  url: string;
+  author: string;
+  headline: string;
+  title: string;
+  excerpt: string;
+  postedAt: string | null;
+  why: string;
+  /** Read from the public page by Herald, not reported by the search. */
+  comments?: number;
+  likes?: number;
+  /** The comments the page shows, which the draft builds on. */
+  discussion?: Reply[];
+}
+
+export type EngageKind = "post" | "article";
+
+export interface Engagement {
+  id: string;
+  kind: EngageKind;
+  status: DraftStatus;
+  target: Target;
+  /** Other posts the search turned up, so you can switch without a new search. */
+  alternatives: Target[];
+  body: string;
+  flags: PrivacyFlag[];
+  scheduledFor: number | null;
+  doneAt: number | null;
+  via: "api" | "browser" | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type JobSource =
+  | "linkedin"
+  | "linkedin-posts"
+  | "hn"
+  | "remotive"
+  | "remoteok"
+  | "himalayas"
+  | "jobicy"
+  | "weworkremotely"
+  | "workingnomads"
+  | "getonbrd"
+  | "arbeitnow";
+
+export type JobStatus =
+  | "new"
+  | "drafted"
+  | "scheduled"
+  | "sending"
+  | "sent"
+  | "applied"
+  | "dismissed"
+  | "failed";
+
+export interface ApplicationEmail {
+  to: string;
+  subject: string;
+  body: string;
+  cvId: string | null;
+  /** What the posting asks for that your CV and details do not answer, for you to add. */
+  asks?: string[];
+}
+
+/** How to reach you. Goes to the model that writes applications, never into a post. */
+export interface Contact {
+  email: string;
+  phone: string;
+  location: string;
+  links: string[];
+}
+
+/** The person or company behind a hiring post. */
+export interface Poster {
+  name: string;
+  headline: string;
+  url: string;
+  /** How far they are from you. Only 1st degree gets a plain message for free. */
+  degree: 1 | 2 | 3 | null;
+}
+
+/** For LinkedIn. Herald writes it; you send it. */
+export interface JobMessage {
+  body: string;
+  /** Short enough to go with a connection request, for people you are not connected to. */
+  note: string;
+  asks: string[];
+  sentAt: number | null;
+}
+
+/** Longest note LinkedIn takes with a connection request on a free account. */
+export const NOTE_MAX = 200;
+
+export interface Job {
+  id: string;
+  source: JobSource;
+  title: string;
+  company: string;
+  location: string;
+  remote: boolean;
+  url: string;
+  excerpt: string;
+  emails: string[];
+  salary: string | null;
+  postedAt: number | null;
+  foundAt: number;
+  score: number | null;
+  fit: string | null;
+  lang: "en" | "pt";
+  status: JobStatus;
+  email: ApplicationEmail | null;
+  /** These three are missing on jobs found before Herald wrote messages. */
+  message?: JobMessage | null;
+  poster?: Poster | null;
+  /** How the posting says to apply, when it is not an ordinary form: "Comment FULL STACK". */
+  how?: string | null;
+  flags: PrivacyFlag[];
+  sentAt: number | null;
+  error: string | null;
+}
+
+export interface ActivityItem {
+  id: string;
+  /** "thread": a conversation with a coding agent in T3 Code. */
+  kind: "commit" | "pr" | "note" | "thread";
+  repo: string | null;
+  title: string;
+  detail: string;
+  url: string | null;
+  at: number;
+  usedBy: string | null;
+  /** Threads only: what is worth sharing from it, in one or two sentences. Null: nothing. */
+  takeaway?: string | null;
+  /** Threads only: the takeaway was looked for. */
+  checked?: boolean;
+}
+
+/** Posts and articles are searched and drafted apart, each on its own clock. */
+export type TaskName =
+  | "post"
+  | "comment-post"
+  | "comment-article"
+  | "jobs"
+  /** Application emails and messages for the best open matches. Runs when asked, and ends every job scan. */
+  | "applications"
+  | "activity";
+
+/** How far a running task is. `total` is 1 to 100; `step` says what is happening in words. */
+export interface Progress {
+  done: number;
+  total: number;
+  step: string;
+}
+
+export interface TaskState {
+  last: number | null;
+  next: number | null;
+  running: boolean;
+  message: string | null;
+  ok: boolean | null;
+  progress?: Progress | null;
+}
+
+export interface Run {
+  id: string;
+  task: TaskName | "publish";
+  startedAt: number;
+  finishedAt: number | null;
+  ok: boolean | null;
+  message: string;
+}
+
+export interface Cv {
+  id: string;
+  name: string;
+  lang: "en" | "pt";
+  /** File name inside data/cvs. A PDF when Drive could convert it. */
+  file: string;
+  driveId: string | null;
+}
+
+export interface RepoSource {
+  path: string;
+  label: string;
+}
+
+/** How Herald looks for one kind of conversation. */
+export interface EngageSettings {
+  everyDays: number;
+  topics: string[];
+  avoid: string[];
+  /** Only answer where this many people have commented, so there is a conversation to join. */
+  minComments: number;
+  maxAgeDays: number;
+  /** LinkedIn pages to start from: "company/nvidia-ai", "newsletters/…", or a person's post. */
+  follow: string[];
+}
+
+export interface Settings {
+  autoLockMinutes: number;
+  profile: {
+    name: string;
+    headline: string;
+    about: string;
+    voice: string;
+    /** Closes every application email: name, links, phone if you want one. */
+    signature: string;
+    contact: Contact;
+    /** File name in data/profile, shown on image cards. Null: initials. */
+    photo: string | null;
+  };
+  cadence: {
+    postDays: number;
+    jobsHours: number;
+    /** Local hour when drafts are prepared, so they wait for you in the morning. */
+    draftHour: number;
+  };
+  publish: {
+    /** After you approve: publish right away, or at the next good slot. */
+    mode: "now" | "slot";
+    slotHour: number;
+    weekdaysOnly: boolean;
+  };
+  privacy: {
+    blockedTerms: string[];
+  };
+  sources: {
+    repos: RepoSource[];
+    github: string;
+    authors: string[];
+    lookbackDays: number;
+    /** Conversations with coding agents in T3 Code on this computer. */
+    t3: { enabled: boolean; path: string };
+  };
+  posts: {
+    /** Styles that take turns. The one used longest ago goes next. */
+    styles: PostStyle[];
+  };
+  engage: Record<EngageKind, EngageSettings>;
+  jobs: {
+    /** Plain role names, used by the boards that only take simple words. */
+    queries: string[];
+    /** LinkedIn search strings, Boolean allowed: senior AND (ai OR llm) NOT intern. */
+    searches: string[];
+    /** Searches among LinkedIn posts, for openings people announce in the feed. */
+    postSearches: string[];
+    /** Only postings from the last this many weeks. */
+    maxAgeWeeks: number;
+    /** Minutes spent reading LinkedIn per scan, listings and posts together. */
+    linkedinMinutes: number;
+    locations: string[];
+    remoteOnly: boolean;
+    minScore: number;
+    autoDraft: number;
+    exclude: string[];
+    sources: Record<JobSource, boolean>;
+  };
+  cvs: Cv[];
+  llm: {
+    model: string;
+    effort: "low" | "medium" | "high";
+  };
+  notifyByEmail: boolean;
+  browserVisible: boolean;
+}
+
+export interface Connections {
+  linkedin: {
+    configured: boolean;
+    connected: boolean;
+    name: string | null;
+    picture: string | null;
+    expiresAt: number | null;
+  };
+  google: {
+    configured: boolean;
+    connected: boolean;
+    email: string | null;
+    folderUrl: string | null;
+  };
+  browser: {
+    signedIn: boolean;
+    checkedAt: number | null;
+    open: boolean;
+    /** A window can be shown here; false on a server. */
+    canShow: boolean;
+    /** Your everyday Firefox on this computer is signed in to LinkedIn. */
+    firefoxSession: boolean;
+  };
+  t3: {
+    found: boolean;
+    path: string;
+    threads: number;
+  };
+  sync: {
+    /** Last time `bun run sync` sent your work from your computer. */
+    lastAt: number | null;
+    detail: string | null;
+  };
+  llm: {
+    mode: "api" | "cli" | "none";
+    detail: string;
+  };
+}
+
+export interface Snapshot {
+  settings: Settings;
+  posts: Post[];
+  engagements: Engagement[];
+  jobs: Job[];
+  runs: Run[];
+  tasks: Record<TaskName, TaskState>;
+  connections: Connections;
+}
+
+export const TOPIC_LABEL: Record<PostTopic, string> = {
+  learned: "Something I learned",
+  built: "Something I built",
+  awareness: "Worth knowing",
+};
+
+export const STYLES: Record<PostStyle, { name: string; look: string; writing: string }> = {
+  signal: {
+    name: "Signal",
+    look: "Clean blue card with points, code or steps",
+    writing: "A clear lesson, plainly told",
+  },
+  terminal: {
+    name: "Terminal",
+    look: "Green on black, a session you can read",
+    writing: "A build log: what I ran, what broke, what fixed it",
+  },
+  essay: {
+    name: "Essay",
+    look: "Magazine cover in a dark serif",
+    writing: "A short story that opens in the middle of the scene",
+  },
+  poster: {
+    name: "Poster",
+    look: "One statement in giant letters",
+    writing: "A blunt opinion in one-line paragraphs",
+  },
+  blueprint: {
+    name: "Blueprint",
+    look: "Technical drawing of how the parts connect",
+    writing: "A numbered teardown of how it works",
+  },
+  chalk: {
+    name: "Chalkboard",
+    look: "Handwriting and arrows on a dark board",
+    writing: "Explained to a friend, with one analogy",
+  },
+  numbers: {
+    name: "Numbers",
+    look: "One huge figure over a bar chart",
+    writing: "Starts from a number, then says what it means",
+  },
+  dialogue: {
+    name: "Dialogue",
+    look: "A conversation in large speech blocks",
+    writing: "Questions people ask, answered straight",
+  },
+};
+export const STYLE_NAMES = Object.keys(STYLES) as PostStyle[];
+
+export const SOURCE_LABEL: Record<JobSource, string> = {
+  linkedin: "LinkedIn Jobs",
+  "linkedin-posts": "LinkedIn posts",
+  hn: "HN Who's hiring",
+  remotive: "Remotive",
+  remoteok: "Remote OK",
+  himalayas: "Himalayas",
+  jobicy: "Jobicy",
+  weworkremotely: "We Work Remotely",
+  workingnomads: "Working Nomads",
+  getonbrd: "Get on Board",
+  arbeitnow: "Arbeitnow",
+};

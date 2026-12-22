@@ -2,4 +2,104 @@
 
 # Herald
 
-Created in [T3 Code](https://t3.codes).
+A personal assistant for your LinkedIn presence and job search. It runs on your own computer, with your own accounts, and nothing goes out until you approve it.
+
+- **Posts, every 3 days.** Herald reads your commits, pull requests and the lessons from your T3 Code agent conversations, picks something you learned, something you built, or an AI and computing topic worth knowing about, and drafts a post with an image card (signed with your photo) and hashtags. Eight styles take turns (Signal, Terminal, Essay, Poster, Blueprint, Chalkboard, Numbers, Dialogue), all dark; each has its own typeface, its own way of writing and its own kind of picture, and any draft can be rewritten in another one. Project names, people, companies, links and numbers are kept out, and a privacy check flags anything that slips through. You edit (every change saves itself, and the editor says when it has), approve, and it publishes, now or at the next good slot.
+- **Comments, every 6 days.** One on a post and one on an article, each with its own page, clock and settings. Herald reads your LinkedIn feed, searches your topics and opens the pages you follow, all in its own Firefox (or only the public pages, when that is signed out), keeps what is recent, in your topics and already being discussed (5 comments or more by default; never job posts or hiring threads), reads those comments, and drafts one that adds to them. You approve, and it posts.
+- **Jobs, every day.** It reads hiring posts in your LinkedIn feed and in post searches (“vaga backend senior remoto”), the openings people announce that LinkedIn Jobs never lists. It scans LinkedIn Jobs with Boolean searches such as `senior AND (ai OR llm) NOT junior`, newest first, plus HN “Who is hiring”, Remotive, Remote OK, Himalayas, Arbeitnow, Jobicy, We Work Remotely, Working Nomads and Get on Board. Only postings from the last 3 weeks count (you can change that). It scores up to 240 openings and 90 hiring posts a scan against your profile, with half of the 240 kept for LinkedIn Jobs; the rest wait for the next scan. At the end it writes to the best ones that have someone to write to: an email when there is an address, a LinkedIn message and a connection note when a person posted it, five per request to keep usage low: each is built from what that posting asks for and the lines of your CV that answer it, signed with your email, phone and links, with the right CV attached. What the posting asks for and Herald does not know is listed for you. A scan cut short by a restart goes on where it stopped when Herald starts again, within a day. You approve, and emails go out from your Gmail. LinkedIn messages you send yourself: one button copies the text and opens the person.
+- **Gmail and Drive.** Draft alerts and applications go out from your Gmail. Published posts and their images are archived in a Herald folder in your Drive, and Drive turns Word CVs into PDFs.
+
+The Inbox shows how you are keeping up with posting and commenting, which is what LinkedIn's Social Selling Index rewards, with a link to your score. Every scan and draft shows a progress bar with what it is doing.
+
+## Run it
+
+```sh
+bun install
+bun run browsers     # Playwright's Firefox, once: image cards and comments
+bun run build
+bun run start        # http://localhost:4620
+```
+
+The first time, choose a master password. Herald then fills in your settings: name, headline and About from `~/.t3/projects/job`, your CVs, your git identity, your repositories and your GitHub login, and your email, phone and links from your CV. Check them in **Settings**. How often each thing runs, and what it looks for, is set in the **Settings** tab of its own page.
+
+For development, `bun run dev` serves the app with hot reload at http://localhost:4630.
+
+## Connect your accounts
+
+Everything below is also explained in **Settings → Connections**, with the redirect URLs ready to copy.
+
+**Claude** drafts everything. With Claude Code installed and signed in, Herald uses it and nothing else is needed. To use the API instead: `ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart`, and set `HERALD_LLM=api`.
+
+**LinkedIn** (to publish posts):
+
+1. Create an app at https://www.linkedin.com/developers/apps/new. It needs a company page; any page you admin works.
+2. Under **Products**, add “Sign In with LinkedIn using OpenID Connect” and “Share on LinkedIn”.
+3. Under **Auth**, add the redirect URL `http://localhost:4620/oauth/linkedin/callback`.
+4. Copy `.env.example` to `.env` and fill in `LINKEDIN_CLIENT_ID` and `LINKEDIN_CLIENT_SECRET`. Restart Herald and press **Connect**.
+
+LinkedIn sign-ins last 60 days. Herald reminds you a week before and shows the date in Settings.
+
+**Google** (Gmail and Drive):
+
+1. Create a project at https://console.cloud.google.com and enable the **Gmail API** and the **Google Drive API**.
+2. Set up the OAuth consent screen as **External** and add yourself as a test user. Then **publish** it: in testing mode Google signs you out every 7 days. Since only you use it, it does not need verification; you will see an “unverified app” screen once.
+3. Create an OAuth client of type **Web application** with the redirect URI `http://localhost:4620/oauth/google/callback`.
+4. Fill in `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `.env`. Restart and press **Connect**.
+
+Herald asks only for `gmail.send` (it cannot read your mail) and `drive.file` (it sees only files it created).
+
+**LinkedIn in Herald's Firefox** (to find conversations, comment and scan for jobs): hiring posts show only to members, and LinkedIn Jobs answers a signed-in browser without the limit it puts on visitors, so the job scan reads both from here. The comment search reads your feed, topic searches and company pages the same way; articles, newsletters and discussions it opens as a visitor, without your session. Signed out, both still work, slower and without the feed. LinkedIn also lets only approved partner apps comment through its API, so Herald posts approved comments from its own Firefox profile. It uses Playwright's build of Firefox (install it once with `bun run browsers`), because Playwright cannot drive the Firefox you browse with. Your everyday Firefox is still the easy way in: if it is signed in to LinkedIn, **Use my Firefox sign-in** in Settings copies that session over. Otherwise press **Sign in** and log in once in the window that opens, or paste the `li_at` cookie from any signed-in browser. Automating the LinkedIn website is against LinkedIn's user agreement, and LinkedIn can restrict an account for it. Herald keeps it to one or two comments a week, each approved by you, and to scans and searches that only read, at a steady pace; the job scan stops after the minutes you set in **Jobs → Settings**. To keep your account out of all reading, sign Herald's Firefox out. If you would rather not, use **I'll post it myself** on each comment: it copies the text and opens the post.
+
+**T3 Code** (agent conversations): Herald reads T3 Code's database on this computer read-only (`~/.t3/userdata/statev2.sqlite`, or `T3_STATE_DB`), and Claude keeps one takeaway per conversation that taught something, without names or code. Routine threads are marked and skipped. Turn it off in **Posts → Settings**.
+
+## Docker and Dokploy
+
+The `Dockerfile` builds an image that runs as an unprivileged user, listens on port 4620 and keeps everything in `/data`: the database, the encryption key, images, CVs and the Firefox profile. It includes Playwright's Firefox for image cards and comments, and Claude Code (build with `--build-arg CLAUDE_CODE=0` to leave it out). `GET /api/health` answers the healthcheck.
+
+In Dokploy:
+
+1. **Create Application**, source **GitHub** (this repository once it is pushed, and its branch), **Build Type: Dockerfile**, path `Dockerfile`.
+2. **Environment**:
+   - `PUBLIC_ORIGIN=https://your-domain`.
+   - Claude: `CLAUDE_CODE_OAUTH_TOKEN` to draft with your Claude subscription (run `claude setup-token` on your computer to get one), or `ANTHROPIC_API_KEY` with `HERALD_LLM=api`.
+   - `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`. In both developer consoles, add the redirect URLs on your domain: `https://your-domain/oauth/linkedin/callback` and `https://your-domain/oauth/google/callback`.
+   - Optional: `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`; `HERALD_SECRET` to keep the encryption key out of the volume.
+3. **Advanced → Volumes**: a named volume (type *Volume*, not *Bind*) mounted at `/data`, so the database survives deploys.
+4. **Domains**: your domain, **Container Port 4620**, HTTPS on with Let's Encrypt.
+5. **Deploy**. The **Logs** show a 6-digit setup code: open the domain, choose the master password and type the code.
+
+A server cannot see your repositories, your T3 Code conversations or your Firefox. Send them from your computer: **Settings → Connections → Sync from your computer** shows a token and the command. In a copy of this repository on your computer (`bun install` once):
+
+```sh
+HERALD_URL=https://your-domain HERALD_SYNC_TOKEN=<token> bun run sync --watch
+```
+
+It reads your commits and pull requests, T3 Code threads and Firefox's LinkedIn sign-in, sends them, and repeats every 6 hours with `--watch`. Add `--days 30` to send further back, or `--no-linkedin` to keep the sign-in on your computer. Your photo does not travel: add it in **Settings → You**.
+
+LinkedIn may ask you to sign in again when your session suddenly comes from a data center, and it limits fast readers of its job search harder from server addresses. If comments stop working, run the sync again or paste a fresh `li_at`.
+
+## Privacy
+
+Every draft is written under rules that forbid personal data and project internals: no repository, company, customer or codenames, no links to private systems, no confidential numbers. Then a scanner looks for emails, phone numbers, CPF/CNPJ, keys and tokens, internal hosts and private links, and the words on your private list. Herald seeds that list with your repository and organization names; add your employers, clients and products in **Settings → Privacy**. A draft that trips the scanner is rewritten once and then shown with the findings.
+
+Your work history, tokens and drafts stay in `data/`. OAuth tokens are encrypted with a key in `data/secret.key` (or `HERALD_SECRET`).
+
+## Data
+
+SQLite in `data/herald.db` by default. To use Turso instead, set `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`.
+
+Forgot the master password? Stop Herald and run `bun run reset-password`. Your data stays.
+
+## Checks
+
+```sh
+bun run check        # format, lint, types, tests
+bun run styles       # redraw the sample cards in assets/styles after changing a style
+```
+
+To try a build next to a running Herald, give it its own data, build and port:
+
+```sh
+bunx vite build --outDir /tmp/herald-dist
+HERALD_DATA_DIR=/tmp/herald-data HERALD_DIST=/tmp/herald-dist PORT=4621 bun src/server/main.ts
+```

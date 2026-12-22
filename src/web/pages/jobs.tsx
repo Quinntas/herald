@@ -1,0 +1,755 @@
+import {
+  ArrowLeft,
+  Briefcase,
+  Check,
+  Copy,
+  ExternalLink,
+  Mail,
+  MapPin,
+  MessageSquareText,
+  Radar,
+  RefreshCw,
+  Search,
+  Send,
+  Sparkles,
+  X,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  NOTE_MAX,
+  SOURCE_LABEL,
+  type ApplicationEmail,
+  type Job,
+  type JobMessage,
+  type Snapshot,
+} from "@core/types.ts";
+import { act, api, report, useSnapshot } from "../lib/data.ts";
+import { flushAll, useAutoGrow, useDraft } from "../lib/hooks.ts";
+import { href, Link, navigate, setQuery, useLocation } from "../lib/router.tsx";
+import { shortDate, when } from "../ui/bits.tsx";
+import { Tabs } from "../ui/config.tsx";
+import { Flags, JobStatusPill, Saved } from "../ui/feed.tsx";
+import {
+  Button,
+  cx,
+  Empty,
+  Field,
+  Input,
+  Page,
+  Panel,
+  Segmented,
+  Select,
+  Textarea,
+} from "../ui/kit.tsx";
+import { TaskProgress, WorkProgress } from "../ui/progress.tsx";
+import { JobSettings } from "./jobs-settings.tsx";
+
+type View = "review" | "contact" | "applied" | "dismissed";
+
+/** Someone to write to: an address in the posting, or the person who posted it. */
+const reachable = (job: Job) => job.emails.length > 0 || Boolean(job.poster);
+
+const VIEWS: Record<View, (job: Job) => boolean> = {
+  review: (job) => ["new", "drafted", "failed", "scheduled", "sending"].includes(job.status),
+  contact: (job) => reachable(job) && job.status !== "dismissed",
+  applied: (job) => job.status === "sent" || job.status === "applied",
+  dismissed: (job) => job.status === "dismissed",
+};
+
+/** Ready-to-send first, then the best matches, then the newest. */
+const rank = (job: Job) =>
+  (job.status === "drafted" || job.status === "failed" ? 1000 : 0) +
+  (reachable(job) ? 30 : 0) +
+  (job.score ?? 0);
+
+export function Jobs() {
+  const snapshot = useSnapshot();
+  const { query } = useLocation();
+  const view = (query.view as View | undefined) ?? "review";
+  const [search, setSearch] = useState("");
+  const task = snapshot.tasks.jobs;
+  const writing = snapshot.tasks.applications;
+  const { minScore } = snapshot.settings.jobs;
+  // Good matches with someone to write to and nothing written yet.
+  const unwritten = snapshot.jobs.filter(
+    (job) => job.status === "new" && reachable(job) && (job.score ?? 0) >= minScore,
+  ).length;
+
+  const list = useMemo(() => {
+    const words = search.toLowerCase().split(/\s+/).filter(Boolean);
+    return snapshot.jobs
+      .filter(VIEWS[view] ?? VIEWS.review)
+      .filter((job) => {
+        const hay = `${job.title} ${job.company} ${job.location}`.toLowerCase();
+        return words.every((word) => hay.includes(word));
+      })
+      .sort((a, b) => rank(b) - rank(a) || (b.postedAt ?? b.foundAt) - (a.postedAt ?? a.foundAt));
+  }, [snapshot.jobs, view, search]);
+
+  const selected = query.id ? snapshot.jobs.find((job) => job.id === query.id) : undefined;
+  const counts = Object.fromEntries(
+    (Object.keys(VIEWS) as View[]).map((key) => [key, snapshot.jobs.filter(VIEWS[key]).length]),
+  );
+
+  const openings = (
+    <>
+      {!task.running && task.ok && task.message && (
+        <p className="mb-5 text-13 text-faint">
+          Last scan {when(task.last)}: {task.message}
+        </p>
+      )}
+      <div className="grid gap-5 lg:min-h-0 lg:flex-1 lg:grid-cols-[minmax(0,380px)_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)]">
+        <div className={cx("min-w-0 lg:flex lg:flex-col", selected && "max-lg:hidden")}>
+          {unwritten > 0 && !task.running && !writing.running && (
+            <div className="mb-3 flex items-center justify-between gap-3 rounded-xl bg-accent-wash/60 py-2 pr-2 pl-3.5 text-13">
+              <span>
+                {unwritten} {unwritten === 1 ? "match has" : "matches have"} someone to write to
+              </span>
+              <Button
+                size="sm"
+                variant="primary"
+                onClick={() => void act("run", { task: "applications" })}
+              >
+                <Sparkles /> Write {unwritten === 1 ? "it" : `${Math.min(unwritten, 20)}`}
+              </Button>
+            </div>
+          )}
+          <Segmented
+            label="Show"
+            className="mb-3 flex w-full"
+            value={view}
+            onChange={(next) => setQuery({ view: next === "review" ? null : next, id: null })}
+            options={[
+              { value: "review", label: `To review ${counts.review || ""}` },
+              { value: "contact", label: "Contact" },
+              { value: "applied", label: `Applied ${counts.applied || ""}` },
+              { value: "dismissed", label: "Hidden" },
+            ]}
+          />
+          <div className="relative mb-3">
+            <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-faint" />
+            <Input
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="Filter by title, company, place"
+              className="pl-9"
+            />
+          </div>
+          {list.length === 0 ? (
+            <Panel>
+              <Empty icon={<Briefcase />} title={search ? "No matches" : "Nothing here"}>
+                {view === "review"
+                  ? task.next
+                    ? `The next scan runs ${when(task.next)}.`
+                    : "Run a scan to find openings."
+                  : null}
+              </Empty>
+            </Panel>
+          ) : (
+            <ul className="lg:overflow-y-auto [scrollbar-width:thin] -m-1 space-y-1.5 p-1 lg:min-h-0 lg:flex-1">
+              {list.slice(0, 200).map((job) => (
+                <li key={job.id}>
+                  <JobRow job={job} active={job.id === selected?.id} view={view} />
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+        <div className={cx("min-w-0", !selected && "max-lg:hidden")}>
+          {selected ? (
+            <Detail key={selected.id} job={selected} snapshot={snapshot} />
+          ) : (
+            <Panel>
+              <Empty icon={<Mail />} title="Pick a job">
+                Its description, why it fits, and the email or message Herald drafted for it show
+                here.
+              </Empty>
+            </Panel>
+          )}
+        </div>
+      </div>
+    </>
+  );
+
+  return (
+    <Page
+      fill={query.tab !== "settings"}
+      title="Jobs"
+      lead="Openings from LinkedIn and job boards, scored against your profile. The ones with someone to write to get an email or a LinkedIn message, ready for you to review."
+      actions={
+        <Button
+          variant="primary"
+          disabled={task.running}
+          onClick={() => void act("run", { task: "jobs" })}
+        >
+          <Radar /> {task.running ? "Scanning…" : "Scan now"}
+        </Button>
+      }
+    >
+      <Tabs
+        tabs={[
+          { value: "openings", label: "Openings" },
+          { value: "settings", label: "Settings" },
+        ]}
+      />
+      <TaskProgress name="jobs" />
+      <TaskProgress name="applications" />
+      {query.tab === "settings" ? <JobSettings /> : openings}
+    </Page>
+  );
+}
+
+function Score({ score }: { score: number | null }) {
+  if (score === null) return <span className="text-2xs text-faint">–</span>;
+  return (
+    <span
+      className={cx(
+        "tab grid h-7 w-9 shrink-0 place-items-center rounded-lg text-13 font-semibold",
+        score >= 75
+          ? "bg-good-wash text-good"
+          : score >= 55
+            ? "bg-accent-wash text-accent-ink"
+            : "bg-sunken text-soft",
+      )}
+      title="How well it fits, 0 to 100"
+    >
+      {score}
+    </span>
+  );
+}
+
+function JobRow({ job, active, view }: { job: Job; active: boolean; view: View }) {
+  return (
+    <Link
+      to={href("/jobs", { view: view === "review" ? null : view, id: job.id })}
+      className={cx(
+        "flex items-start gap-3 rounded-xl border bg-panel px-3.5 py-3 transition-colors duration-75 hover:border-line-strong",
+        active && "border-accent ring-1 ring-accent",
+      )}
+    >
+      <Score score={job.score} />
+      <div className="min-w-0 flex-1">
+        <div className="truncate font-medium leading-snug">{job.title}</div>
+        <div className="truncate text-13 text-soft">
+          {job.company}
+          {job.location ? ` · ${job.location}` : ""}
+        </div>
+        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+          {job.status !== "new" && <JobStatusPill status={job.status} />}
+          {job.emails.length > 0 && job.status === "new" && (
+            <span className="inline-flex items-center gap-1 text-2xs text-accent-ink">
+              <Mail className="size-3" /> Email
+            </span>
+          )}
+          {job.poster && job.status === "new" && (
+            <span className="inline-flex items-center gap-1 text-2xs text-accent-ink">
+              <MessageSquareText className="size-3" /> Message
+            </span>
+          )}
+          <span className="text-2xs text-faint">
+            {SOURCE_LABEL[job.source]} · {when(job.postedAt ?? job.foundAt)}
+          </span>
+        </div>
+      </div>
+    </Link>
+  );
+}
+
+function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
+  const [description, setDescription] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  useEffect(() => {
+    let live = true;
+    void api<{ description: string }>(`job?id=${encodeURIComponent(job.id)}`)
+      .then((data) => live && setDescription(data.description))
+      .catch(() => live && setDescription(job.excerpt));
+    return () => {
+      live = false;
+    };
+  }, [job.id, job.excerpt]);
+
+  const run = async (label: string, path: string, body: object, done?: string) => {
+    setBusy(label);
+    await act(path, body, done);
+    setBusy(null);
+  };
+  const byEmail = job.emails.length > 0 && job.status !== "dismissed";
+  // Anyone can be written to on LinkedIn, so every open job has this one.
+  const byMessage = job.status !== "dismissed";
+  const tabs = [
+    { name: "description" as const, label: "Description" },
+    ...(byEmail
+      ? [{ name: "email" as const, label: job.email ? "Application email" : "Apply by email" }]
+      : []),
+    ...(byMessage ? [{ name: "message" as const, label: "LinkedIn message" }] : []),
+  ];
+  const [view, setView] = useState<"description" | "email" | "message">(
+    job.status !== "drafted" && job.status !== "failed"
+      ? "description"
+      : job.email
+        ? "email"
+        : job.message
+          ? "message"
+          : "description",
+  );
+  const tab = tabs.some((item) => item.name === view) ? view : "description";
+
+  // On a wide screen the panel ends where the window does and scrolls by itself, so the end of the
+  // description and the email are both in reach however long the list beside it is.
+  return (
+    <section className="flex flex-col overflow-hidden rounded-2xl border bg-panel lg:max-h-full">
+      <header className="shrink-0 px-5 pt-5 max-md:px-4 max-md:pt-4">
+        <button
+          type="button"
+          onClick={() => setQuery({ id: null })}
+          className="mb-3 inline-flex items-center gap-1 text-13 text-soft hover:text-ink lg:hidden"
+        >
+          <ArrowLeft className="size-3.5" /> All jobs
+        </button>
+        <div className="flex items-start gap-4">
+          <div className="min-w-0 flex-1">
+            <h2 className="text-lg font-semibold leading-snug tracking-tight">{job.title}</h2>
+            <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-13 text-soft">
+              <span className="font-medium text-ink">{job.company}</span>
+              {job.location && (
+                <span className="inline-flex items-center gap-1">
+                  <MapPin className="size-3.5" />
+                  {job.location}
+                </span>
+              )}
+              {job.remote && <span>Remote</span>}
+              {job.salary && <span>{job.salary}</span>}
+              <span className="text-faint">
+                {SOURCE_LABEL[job.source]}, {job.postedAt ? shortDate(job.postedAt) : "recent"}
+              </span>
+            </div>
+          </div>
+          <Score score={job.score} />
+        </div>
+        {job.fit && <p className="mt-2.5 text-13 text-soft">{job.fit}</p>}
+        {job.poster && (
+          <p className="mt-2.5 text-13 text-soft">
+            Posted by{" "}
+            <a
+              href={job.poster.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-ink hover:underline"
+            >
+              {job.poster.name}
+            </a>
+            {job.poster.headline && `, ${job.poster.headline}`}
+          </p>
+        )}
+        {job.how && (
+          <p className="mt-2 text-13">
+            <span className="font-medium">How to apply:</span> {job.how}
+          </p>
+        )}
+        <div className="mt-3 flex flex-wrap items-center gap-1.5">
+          <Button size="sm" onClick={() => window.open(job.url, "_blank", "noopener")}>
+            <ExternalLink /> Open posting
+          </Button>
+          {job.status !== "applied" && job.status !== "sent" && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() =>
+                void act("job/status", { id: job.id, status: "applied" }, "Marked as applied")
+              }
+            >
+              <Check /> I applied
+            </Button>
+          )}
+          {job.status !== "dismissed" ? (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                void act("job/status", { id: job.id, status: "dismissed" }, "Hidden");
+                navigate(href("/jobs"));
+              }}
+            >
+              <X /> Not for me
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() =>
+                void act("job/status", { id: job.id, status: "new" }, "Back in review")
+              }
+            >
+              Bring back
+            </Button>
+          )}
+        </div>
+        <div
+          role="tablist"
+          className="mt-3 -mx-5 flex gap-5 border-b px-5 max-md:-mx-4 max-md:px-4"
+        >
+          {tabs.map(({ name, label }) => (
+            <button
+              key={name}
+              type="button"
+              role="tab"
+              aria-selected={tab === name}
+              onClick={() => setView(name)}
+              className={cx(
+                "-mb-px h-10 border-b-2 border-transparent text-13 whitespace-nowrap text-soft hover:text-ink max-md:h-11",
+                tab === name && "border-accent font-medium text-ink",
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </header>
+
+      <div
+        role="tabpanel"
+        hidden={tab !== "description"}
+        className="lg:overflow-y-auto [scrollbar-width:thin] min-h-0 flex-1 px-5 py-4 max-md:px-4"
+      >
+        {description === null ? (
+          <div className="space-y-2">
+            {[90, 75, 82, 60].map((width) => (
+              <div
+                key={width}
+                className="h-3 animate-pulse rounded bg-sunken"
+                style={{ width: `${width}%` }}
+              />
+            ))}
+          </div>
+        ) : (
+          <div className="max-w-[72ch] leading-relaxed whitespace-pre-line">{description}</div>
+        )}
+      </div>
+
+      {byEmail && (
+        <div
+          role="tabpanel"
+          hidden={tab !== "email"}
+          className="lg:overflow-y-auto [scrollbar-width:thin] min-h-0 flex-1 px-5 py-4 max-md:px-4"
+        >
+          {job.status === "sent" && job.sentAt && (
+            <p className="mb-3 text-13 text-good">Sent {when(job.sentAt)}</p>
+          )}
+          {job.status === "failed" && job.error && (
+            <div className="mb-4 rounded-xl bg-bad-wash px-3.5 py-2.5 text-13 text-bad">
+              Not sent: {job.error}
+            </div>
+          )}
+          {busy === "draft" && (
+            <div className="mb-4">
+              <WorkProgress
+                title="Writing the email"
+                step="Matching the posting to your CV"
+                usual={25_000}
+              />
+            </div>
+          )}
+          {job.email ? (
+            <Composer
+              job={job}
+              email={job.email}
+              snapshot={snapshot}
+              busy={busy}
+              onRedraft={() =>
+                void run("draft", "job/draft", { id: job.id, only: "email" }, "New draft ready")
+              }
+              onSend={() => void run("send", "job/approve", { id: job.id }, "Sending…")}
+            />
+          ) : (
+            <div className="flex flex-col items-start gap-3">
+              <p className="max-w-[60ch] text-soft">
+                Applications go to {job.emails.join(" or ")}. Herald writes one for this posting
+                from your CV and attaches it.
+              </p>
+              <Button
+                variant="primary"
+                disabled={busy !== null}
+                onClick={() =>
+                  void run("draft", "job/draft", { id: job.id, only: "email" }, "Draft ready")
+                }
+              >
+                <Sparkles /> {busy === "draft" ? "Writing…" : "Write the email"}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {byMessage && (
+        <div
+          role="tabpanel"
+          hidden={tab !== "message"}
+          className="lg:overflow-y-auto [scrollbar-width:thin] min-h-0 flex-1 px-5 py-4 max-md:px-4"
+        >
+          {busy === "message" && (
+            <div className="mb-4">
+              <WorkProgress
+                title="Writing the message"
+                step="Matching the posting to your CV"
+                usual={20_000}
+              />
+            </div>
+          )}
+          {job.message ? (
+            <MessageComposer
+              job={job}
+              message={job.message}
+              busy={busy !== null}
+              onRedraft={() =>
+                void run("message", "job/draft", { id: job.id, only: "message" }, "New draft ready")
+              }
+            />
+          ) : (
+            <div className="flex flex-col items-start gap-3">
+              <p className="max-w-[60ch] text-soft">
+                {job.poster
+                  ? `Herald writes a short message to ${job.poster.name} from your CV, and a note for a connection request.`
+                  : "This posting names nobody. Herald writes a short message you can send to a recruiter at the company, and a note for a connection request."}
+              </p>
+              <Button
+                variant="primary"
+                disabled={busy !== null}
+                onClick={() =>
+                  void run("message", "job/draft", { id: job.id, only: "message" }, "Draft ready")
+                }
+              >
+                <Sparkles /> {busy === "message" ? "Writing…" : "Write the message"}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/** Where to send it: the person who posted, or recruiters at the company. */
+const recipientUrl = (job: Job) =>
+  job.poster?.url ||
+  `https://www.linkedin.com/search/results/people/?keywords=${encodeURIComponent(`${job.company} recruiter`)}`;
+
+/** Herald writes the message and you send it, so nothing is sent on LinkedIn in your name. */
+function MessageComposer({
+  job,
+  message,
+  busy,
+  onRedraft,
+}: {
+  job: Job;
+  message: JobMessage;
+  busy: boolean;
+  onRedraft: () => void;
+}) {
+  const { body, note } = message;
+  const draft = useDraft(`${job.id}:message`, { body, note }, (next) =>
+    act("job/message", { id: job.id, message: next }),
+  );
+  const grow = useAutoGrow(draft.value.body);
+  const connected = job.poster?.degree === 1;
+  const copyAndOpen = async (text: string) => {
+    // Copied first: the browser refuses once the new tab has taken over.
+    const copied = await navigator.clipboard.writeText(text).then(
+      () => true,
+      () => false,
+    );
+    if (!copied) return report(new Error("Could not copy. Select the text and copy it yourself."));
+    window.open(recipientUrl(job), "_blank", "noopener");
+    void flushAll();
+  };
+  const long = draft.value.note.length > NOTE_MAX;
+  return (
+    <div className="space-y-3">
+      {message.sentAt && <p className="text-13 text-good">Sent {when(message.sentAt)}</p>}
+      <Field
+        label="Message"
+        hint={
+          connected
+            ? "You are connected, so this goes straight to their inbox."
+            : "LinkedIn delivers this to your connections, and to others when their profile allows it."
+        }
+      >
+        {(id) => (
+          <Textarea
+            id={id}
+            ref={grow}
+            value={draft.value.body}
+            onChange={(event) => draft.set({ ...draft.value, body: event.target.value })}
+            onBlur={() => void draft.flush()}
+            className="min-h-36 resize-none leading-relaxed"
+          />
+        )}
+      </Field>
+      {!connected && (
+        <Field
+          label="Note for a connection request"
+          hint={`${draft.value.note.length} of ${NOTE_MAX} characters`}
+        >
+          {(id) => (
+            <Textarea
+              id={id}
+              value={draft.value.note}
+              aria-invalid={long}
+              onChange={(event) => draft.set({ ...draft.value, note: event.target.value })}
+              onBlur={() => void draft.flush()}
+              className="min-h-20 resize-none leading-relaxed"
+            />
+          )}
+        </Field>
+      )}
+      {message.asks.length > 0 && !message.sentAt && (
+        <div className="rounded-xl bg-warn-wash px-3.5 py-2.5 text-13">
+          <span className="font-medium text-warn">The posting also asks for: </span>
+          {message.asks.join(", ")}. Add it before you send.
+        </div>
+      )}
+      <Flags flags={job.flags} />
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        <Button variant="primary" onClick={() => void copyAndOpen(draft.value.body)}>
+          <Copy /> Copy message, {job.poster ? `open ${job.poster.name}` : "find a recruiter"}
+        </Button>
+        {!connected && (
+          <Button disabled={long} onClick={() => void copyAndOpen(draft.value.note)}>
+            <Copy /> Copy note
+          </Button>
+        )}
+        {!message.sentAt && (
+          <Button
+            onClick={async () => {
+              await flushAll();
+              void act("job/messaged", { id: job.id }, "Marked as applied");
+            }}
+          >
+            <Check /> I sent it
+          </Button>
+        )}
+        <Button variant="ghost" disabled={busy} onClick={onRedraft}>
+          <RefreshCw /> Redraft
+        </Button>
+        <span className="ml-auto">
+          <Saved state={draft.state} />
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function Composer({
+  job,
+  email,
+  snapshot,
+  busy,
+  onRedraft,
+  onSend,
+}: {
+  job: Job;
+  email: ApplicationEmail;
+  snapshot: Snapshot;
+  busy: string | null;
+  onRedraft: () => void;
+  onSend: () => void;
+}) {
+  const locked = job.status === "sent" || job.status === "sending" || job.status === "scheduled";
+  const draft = useDraft(job.id, email, (next) => act("job/update", { id: job.id, email: next }));
+  const grow = useAutoGrow(draft.value.body);
+  const patch = (change: Partial<ApplicationEmail>) => draft.set({ ...draft.value, ...change });
+  const cvs = snapshot.settings.cvs;
+  const google = snapshot.connections.google;
+  return (
+    <div className="space-y-3">
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="To">
+          {(id) => (
+            <Input
+              id={id}
+              value={draft.value.to}
+              readOnly={locked}
+              onChange={(event) => patch({ to: event.target.value })}
+            />
+          )}
+        </Field>
+        <Field label="CV attached">
+          {(id) => (
+            <Select
+              id={id}
+              value={draft.value.cvId ?? "none"}
+              onChange={(value) => patch({ cvId: value === "none" ? null : value })}
+              options={[
+                ...cvs.map((cv) => ({
+                  value: cv.id,
+                  label: `${cv.name} (${cv.lang.toUpperCase()})`,
+                })),
+                { value: "none", label: "No attachment" },
+              ]}
+            />
+          )}
+        </Field>
+      </div>
+      <Field label="Subject">
+        {(id) => (
+          <Input
+            id={id}
+            value={draft.value.subject}
+            readOnly={locked}
+            onChange={(event) => patch({ subject: event.target.value })}
+          />
+        )}
+      </Field>
+      <Field label="Message">
+        {(id) => (
+          <Textarea
+            id={id}
+            ref={grow}
+            value={draft.value.body}
+            readOnly={locked}
+            onChange={(event) => patch({ body: event.target.value })}
+            onBlur={() => void draft.flush()}
+            className="min-h-48 resize-none leading-relaxed"
+          />
+        )}
+      </Field>
+      {!locked && Boolean(email.asks?.length) && (
+        <div className="rounded-xl bg-warn-wash px-3.5 py-2.5 text-13">
+          <span className="font-medium text-warn">The posting also asks for: </span>
+          {email.asks?.join(", ")}. Add it before you send.
+        </div>
+      )}
+      <Flags flags={job.flags} />
+      {!locked && (
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <Button
+            variant="primary"
+            disabled={busy !== null || !google.connected}
+            onClick={async () => {
+              await flushAll();
+              onSend();
+            }}
+          >
+            <Send /> {busy === "send" ? "Sending…" : `Send from ${google.email ?? "Gmail"}`}
+          </Button>
+          <Button disabled={busy !== null} onClick={onRedraft}>
+            <RefreshCw className={cx(busy === "draft" && "animate-spin")} />{" "}
+            {busy === "draft" ? "Writing…" : "Redraft"}
+          </Button>
+          <span className="ml-auto">
+            <Saved state={draft.state} />
+          </span>
+          {!google.connected && (
+            <p className="w-full text-13 text-warn">
+              Connect Google in{" "}
+              <Link to="/settings#connections" className="underline">
+                Settings
+              </Link>{" "}
+              to send from your Gmail.
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

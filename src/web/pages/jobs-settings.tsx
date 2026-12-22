@@ -1,0 +1,341 @@
+import { FileText, Plus, Search, Trash2, Upload } from "lucide-react";
+import { useRef, useState } from "react";
+import { booleanProblem } from "@core/boolean.ts";
+import { SOURCE_LABEL, type Cv, type JobSource, type Snapshot } from "@core/types.ts";
+import { act, api, report, useSnapshot } from "../lib/data.ts";
+import { combined } from "../lib/hooks.ts";
+import { href, Link } from "../lib/router.tsx";
+import { days, Section, Toggle, useSettings } from "../ui/config.tsx";
+import {
+  Button,
+  Field,
+  Input,
+  Pill,
+  Segmented,
+  Select,
+  Slider,
+  Switch,
+  TagInput,
+} from "../ui/kit.tsx";
+
+const EVERY = [6, 12, 24, 48, 72, 168].map((hours) => ({
+  value: String(hours),
+  label: hours < 24 ? `${hours} hours` : hours === 168 ? "Week" : days(hours / 24),
+}));
+
+export function JobSettings() {
+  const snapshot = useSnapshot();
+  const jobs = useSettings("jobs");
+  const cadence = useSettings("cadence");
+  const { value, patch } = jobs;
+  return (
+    <div className="max-w-3xl space-y-6">
+      <Section title="When and how far back" state={combined(jobs.state, cadence.state)}>
+        <div className="grid items-start gap-6 sm:grid-cols-2">
+          <Field label="Scan every">
+            {(id) => (
+              <Select
+                id={id}
+                value={String(cadence.value.jobsHours)}
+                onChange={(hours) => cadence.patch({ jobsHours: Number(hours) })}
+                options={EVERY}
+              />
+            )}
+          </Field>
+          <Slider
+            label="Only postings from the last"
+            value={value.maxAgeWeeks}
+            min={1}
+            max={12}
+            step={1}
+            format={(v) => `${v} ${v === 1 ? "week" : "weeks"}`}
+            onChange={(maxAgeWeeks) => patch({ maxAgeWeeks })}
+          />
+          <Slider
+            label="Time on LinkedIn per scan"
+            value={value.linkedinMinutes}
+            min={0}
+            max={60}
+            step={5}
+            format={(v) => (v ? `${v} min` : "Skip LinkedIn")}
+            onChange={(linkedinMinutes) => patch({ linkedinMinutes })}
+            hint="Hiring posts first, then LinkedIn Jobs. Herald reads at a steady pace, and faster when its Firefox is signed in."
+          />
+        </div>
+      </Section>
+
+      <Section title="What to search for" state={jobs.state}>
+        <div className="space-y-5">
+          <Searches value={value.searches} onChange={(searches) => patch({ searches })} />
+          <Field
+            label="Searches for hiring posts"
+            hint="Openings people announce on LinkedIn, in the words they would use. Three or four words find the most. Your own feed is read too. Needs Herald's Firefox signed in to LinkedIn."
+          >
+            {(id) => (
+              <TagInput
+                id={id}
+                value={value.postSearches}
+                onChange={(postSearches) => patch({ postSearches })}
+                placeholder="e.g. vaga backend senior remoto"
+              />
+            )}
+          </Field>
+          <Field
+            label="Roles, for the other boards"
+            hint="Plain role names. Boards other than LinkedIn do not understand AND and OR."
+          >
+            {(id) => (
+              <TagInput
+                id={id}
+                value={value.queries}
+                onChange={(queries) => patch({ queries })}
+                placeholder="e.g. Senior Backend Engineer"
+              />
+            )}
+          </Field>
+          <Field label="Places" hint="Used on LinkedIn. Leave empty for anywhere.">
+            {(id) => (
+              <TagInput
+                id={id}
+                value={value.locations}
+                onChange={(locations) => patch({ locations })}
+                placeholder="e.g. Brazil"
+              />
+            )}
+          </Field>
+          <Field label="Skip titles with">
+            {(id) => (
+              <TagInput
+                id={id}
+                value={value.exclude}
+                onChange={(exclude) => patch({ exclude })}
+                placeholder="e.g. clearance"
+              />
+            )}
+          </Field>
+          <Toggle
+            label="Remote only"
+            checked={value.remoteOnly}
+            onChange={(remoteOnly) => patch({ remoteOnly })}
+          />
+        </div>
+      </Section>
+
+      <Section title="Where to look" state={jobs.state}>
+        <div className="grid gap-x-8 sm:grid-cols-2">
+          {(Object.keys(SOURCE_LABEL) as JobSource[]).map((source) => (
+            <div key={source} className="flex h-11 items-center justify-between gap-3 border-b">
+              <span className="text-13">{SOURCE_LABEL[source]}</span>
+              <Switch
+                label={SOURCE_LABEL[source]}
+                checked={value.sources[source]}
+                onChange={(on) => patch({ sources: { ...value.sources, [source]: on } })}
+              />
+            </div>
+          ))}
+        </div>
+      </Section>
+
+      <Section
+        title="Applications"
+        note={
+          <>
+            Emails, and LinkedIn messages for hiring posts. Written together when a scan ends, five
+            to a request, so your CV is read once for each five. Your phone, links and signature are
+            in{" "}
+            <Link to={href("/settings")} className="text-accent-ink hover:underline">
+              Settings
+            </Link>
+            .
+          </>
+        }
+        state={jobs.state}
+      >
+        <div className="grid items-start gap-6 sm:grid-cols-2">
+          <Slider
+            label="Write to the best"
+            value={value.autoDraft}
+            min={0}
+            max={20}
+            step={1}
+            format={(v) => (v ? `${v} per scan` : "None")}
+            onChange={(autoDraft) => patch({ autoDraft })}
+          />
+          <Slider
+            label="Only for matches of at least"
+            value={value.minScore}
+            min={0}
+            max={90}
+            step={5}
+            format={(v) => `${v} / 100`}
+            onChange={(minScore) => patch({ minScore })}
+          />
+        </div>
+      </Section>
+
+      <Cvs snapshot={snapshot} />
+    </div>
+  );
+}
+
+/** LinkedIn searches, one per line, checked against LinkedIn's Boolean rules as you type. */
+function Searches({ value, onChange }: { value: string[]; onChange: (next: string[]) => void }) {
+  const [adding, setAdding] = useState("");
+  const update = (index: number, next: string) =>
+    onChange(value.map((item, i) => (i === index ? next : item)));
+  const add = () => {
+    const clean = adding.trim();
+    if (!clean || value.includes(clean)) return;
+    onChange([...value, clean]);
+    setAdding("");
+  };
+  const problem = booleanProblem(adding);
+  return (
+    <div>
+      <div className="mb-1 text-13 font-medium">LinkedIn searches</div>
+      <p className="mb-2 text-13 text-faint">
+        Write <code className="font-mono">AND</code>, <code className="font-mono">OR</code> and{" "}
+        <code className="font-mono">NOT</code> in capitals, “quotes” for a phrase, parentheses to
+        group. No wildcards. Plain words are joined with AND.
+      </p>
+      {value.length > 0 && (
+        <ul className="mb-2 divide-y rounded-xl border">
+          {value.map((search, index) => {
+            const issue = booleanProblem(search);
+            return (
+              <li key={index} className="px-3.5 py-2">
+                <div className="flex items-center gap-3">
+                  <Search className="size-4 shrink-0 text-faint" />
+                  <input
+                    aria-label={`Search ${index + 1}`}
+                    value={search}
+                    onChange={(e) => update(index, e.target.value)}
+                    className="min-w-0 flex-1 bg-transparent font-mono text-[13px] outline-none"
+                  />
+                  <button
+                    type="button"
+                    aria-label="Remove search"
+                    onClick={() => onChange(value.filter((_, i) => i !== index))}
+                    className="grid size-7 shrink-0 place-items-center rounded-md text-faint hover:bg-sunken hover:text-bad"
+                  >
+                    <Trash2 className="size-3.5" />
+                  </button>
+                </div>
+                {issue && <div className="mt-1 ml-7 text-2xs text-warn">{issue}</div>}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      <div className="flex gap-2">
+        <Input
+          value={adding}
+          onChange={(e) => setAdding(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && add()}
+          placeholder="senior AND (ai OR llm) NOT junior"
+          className="font-mono text-[13px]"
+          aria-invalid={Boolean(problem)}
+        />
+        <Button onClick={add} disabled={!adding.trim()}>
+          <Plus /> Add
+        </Button>
+      </div>
+      {problem && <div className="mt-1 text-2xs text-warn">{problem}</div>}
+    </div>
+  );
+}
+
+function Cvs({ snapshot }: { snapshot: Snapshot }) {
+  const { cvs } = snapshot.settings;
+  const file = useRef<HTMLInputElement>(null);
+  const [lang, setLang] = useState<Cv["lang"]>("en");
+  const [busy, setBusy] = useState<string | null>(null);
+  const saveCvs = (next: Cv[]) => act("settings", { cvs: next });
+  const upload = async (chosen: File | undefined) => {
+    if (!chosen) return;
+    setBusy("upload");
+    try {
+      await api(`cv/upload?name=${encodeURIComponent(chosen.name)}&lang=${lang}`, chosen);
+    } catch (error) {
+      report(error);
+    }
+    setBusy(null);
+  };
+  return (
+    <Section
+      id="cvs"
+      title="CVs"
+      note="Herald attaches the one in the posting's language. Word files can be turned into PDFs through your Drive."
+    >
+      {cvs.length > 0 && (
+        <ul className="mb-3 divide-y rounded-xl border">
+          {cvs.map((cv) => (
+            <li key={cv.id} className="flex flex-wrap items-center gap-3 px-3.5 py-2.5">
+              <FileText className="size-4 shrink-0 text-faint" />
+              <span className="min-w-0 flex-1 truncate">{cv.name}</span>
+              <Pill>{cv.file.toLowerCase().endsWith(".pdf") ? "PDF" : "Word"}</Pill>
+              <Segmented
+                label="Language"
+                value={cv.lang}
+                onChange={(next) =>
+                  void saveCvs(
+                    cvs.map((item) => (item.id === cv.id ? { ...item, lang: next } : item)),
+                  )
+                }
+                options={[
+                  { value: "en", label: "EN" },
+                  { value: "pt", label: "PT" },
+                ]}
+              />
+              {!cv.file.toLowerCase().endsWith(".pdf") && snapshot.connections.google.connected && (
+                <Button
+                  size="sm"
+                  disabled={busy !== null}
+                  onClick={async () => {
+                    setBusy(cv.id);
+                    await act("cv/convert", { id: cv.id }, "Converted to PDF");
+                    setBusy(null);
+                  }}
+                >
+                  {busy === cv.id ? "Converting…" : "Make PDF"}
+                </Button>
+              )}
+              <button
+                type="button"
+                aria-label={`Remove ${cv.name}`}
+                onClick={() => void saveCvs(cvs.filter((item) => item.id !== cv.id))}
+                className="grid size-7 place-items-center rounded-md text-faint hover:bg-sunken hover:text-bad"
+              >
+                <Trash2 className="size-3.5" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <div className="flex flex-wrap items-center gap-2">
+        <Segmented
+          label="Language of the new CV"
+          value={lang}
+          onChange={setLang}
+          options={[
+            { value: "en", label: "English" },
+            { value: "pt", label: "Portuguese" },
+          ]}
+        />
+        <Button disabled={busy !== null} onClick={() => file.current?.click()}>
+          <Upload /> {busy === "upload" ? "Uploading…" : "Add a CV"}
+        </Button>
+        <input
+          ref={file}
+          type="file"
+          hidden
+          accept=".pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+          onChange={(e) => {
+            void upload(e.target.files?.[0]);
+            e.target.value = "";
+          }}
+        />
+      </div>
+    </Section>
+  );
+}

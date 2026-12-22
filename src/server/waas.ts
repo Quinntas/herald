@@ -2,7 +2,7 @@ import { z } from "zod";
 import { homeOf } from "../core/places.ts";
 import { SMALL } from "../core/tags.ts";
 import type { Settings } from "../core/types.ts";
-import { ageOf, htmlToText, relevance, whyNot, ycPlace, type Found } from "./jobs.ts";
+import { htmlToText, relevance, whyNot, ycPlace, type Found } from "./jobs.ts";
 
 /**
  * Work at a Startup, Y Combinator's own job site. Signed in, its directory lists every open job of
@@ -119,9 +119,14 @@ export function ycFilters({ jobs, profile }: Settings): string {
     .join(" AND ");
 }
 
+/** "12/04/2026", the month first. */
+function dayOf(text: string): number | null {
+  const [, month, day, year] = text.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/) ?? [];
+  return year ? Date.UTC(Number(year), Number(month) - 1, Number(day)) : null;
+}
+
 function toFound(company: Company, job: Company["jobs"][number]): Found {
   const place = ycPlace(job.pretty_location_or_remote);
-  const age = ageOf(job.pretty_updated_at);
   const equity = job.pretty_equity_range;
   const visa = job.pretty_sponsors_visa;
   const line = (label: string, value: string) => value && `${label}: ${value}`;
@@ -159,7 +164,7 @@ function toFound(company: Company, job: Company["jobs"][number]): Found {
     ]
       .filter(Boolean)
       .join("\n\n"),
-    postedAt: age === null ? null : Date.now() - age,
+    postedAt: dayOf(job.pretty_updated_at),
     salary: job.pretty_salary_range || null,
     tags: {
       startup: true,

@@ -39,6 +39,15 @@ const settings = (jobs: Partial<Settings["jobs"]> = {}): Settings => ({
   jobs: { ...DEFAULT_SETTINGS.jobs, queries: ["backend engineer"], ...jobs },
 });
 
+/** A date the way the directory writes it, month first. */
+const daysAgo = (days: number) =>
+  new Date(Date.now() - days * 86_400_000).toLocaleDateString("en-US", {
+    month: "2-digit",
+    day: "2-digit",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+
 /** One job the way the directory sends it. */
 const job = (id: number, title = "Backend Engineer", more: object = {}) => ({
   id,
@@ -54,7 +63,7 @@ const job = (id: number, title = "Backend Engineer", more: object = {}) => ({
   pretty_equity_range: "0.50% - 1.00%",
   pretty_min_experience: "3+ years",
   pretty_sponsors_visa: "US citizenship/visa not required",
-  pretty_updated_at: "5 days",
+  pretty_updated_at: daysAgo(5),
   ...more,
 });
 
@@ -169,6 +178,8 @@ test("a posting carries what the site says about the job and the company", async
     salary: "$100K - $150K",
     tags: { startup: true, people: 6, batch: "W26", equity: true, equityText: "0.50% - 1.00%" },
   });
+  const age = Date.now() - (found?.postedAt ?? 0);
+  expect(Math.floor(age / 86_400_000)).toBe(5);
   expect(found?.description).toContain("Build job 42 with TypeScript.");
   expect(found?.description).toContain("Offices: San Francisco, CA, United States");
   expect(found?.description).toContain("Founders: Ana Reis");
@@ -182,7 +193,7 @@ test("known, applied to, old, closed and far away jobs are left out", async () =
       1: [job(1)],
       2: [job(2)],
       3: [
-        job(3, "Backend Engineer", { pretty_updated_at: "about 2 months" }),
+        job(3, "Backend Engineer", { pretty_updated_at: daysAgo(60) }),
         job(4, "Backend Engineer", { pretty_location_or_remote: "New York, NY, US / Remote (US)" }),
         job(5, "Account Executive"),
         job(6),

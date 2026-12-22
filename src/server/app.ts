@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import type { SsiHabits, SsiScore } from "../core/ssi.ts";
 import { REPLY_KINDS, STYLE_NAMES, type Card, type Settings } from "../core/types.ts";
 import { Auth, AuthError, type AuthState } from "./auth.ts";
 import { BrowserError, type Browsers } from "./browser.ts";
@@ -44,6 +45,25 @@ const password = z.string().min(8, "Use at least 8 characters").max(200);
 const id = z.string().min(1).max(200);
 const text = (max: number) => z.string().max(max);
 const words = z.array(z.string().trim().min(1).max(200)).max(100);
+
+const amount = (max: number) => z.number().min(0).max(max).nullable();
+const habits: z.ZodType<SsiHabits> = z.object({
+  activeDays: amount(7),
+  searches: amount(1000),
+  profileViews: amount(1000),
+  messages: amount(1000),
+  replyRate: amount(100),
+  groups: amount(100),
+  endorsements: amount(10_000),
+});
+const points = z.number().min(0).max(25);
+const ssiScore: z.ZodType<SsiScore> = z.object({
+  at: z.number().int().positive(),
+  total: z.number().min(0).max(100),
+  pillars: z
+    .object({ brand: points, find: points, insights: points, relationships: points })
+    .nullable(),
+});
 
 const cardBase = { kicker: text(60), title: text(160) };
 const cardLines = z.array(text(200)).max(16);
@@ -709,6 +729,11 @@ export function createApp(options: AppOptions) {
       case "POST /api/job/seen":
         await tasks.markSeen((await body(request, z.object({ id }))).id);
         return ok();
+
+      case "POST /api/ssi": {
+        await store.saveSsi(await body(request, z.object({ habits, real: ssiScore.nullable() })));
+        return ok();
+      }
 
       case "POST /api/cv/upload": {
         const name = (query.get("name") ?? "").replace(/[\\/:*?"<>|]/g, "_").slice(0, 160);

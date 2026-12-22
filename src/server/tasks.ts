@@ -113,6 +113,7 @@ import {
   type Invitation,
   type StriderProfile,
 } from "./strider.ts";
+import { toReading } from "./ssi.ts";
 
 /** Founding roles, startups and small companies hire the most, so Claude reads those first. */
 export function headStart(found: Found, { jobs }: Settings): number {
@@ -468,6 +469,8 @@ class ScanProgress {
 
 /** How long before a deadline Herald says it once more. */
 const REMIND = 12 * HOUR;
+/** Your own LinkedIn pages, for the SSI estimate. */
+const SSI_EVERY = 7 * DAY;
 /** Answers of yours kept for later forms. The oldest go first. */
 const MOST_ANSWERS = 80;
 /** Strider jobs that can still be filled in. */
@@ -591,6 +594,11 @@ export class Tasks {
     this.state.connections.next = (await this.followUps.watching())
       ? (this.state.connections.last ?? now - CONNECTIONS_EVERY + 60_000) + CONNECTIONS_EVERY
       : null;
+    // Nothing opens your own pages until you ask for it once.
+    this.state.ssi.next =
+      this.state.ssi.last !== null && this.deps.browsers.signedIn
+        ? this.state.ssi.last + SSI_EVERY
+        : null;
     this.state.activity.next = (this.state.activity.last ?? now - 6 * HOUR + 30_000) + 6 * HOUR;
     for (const name of TASKS) {
       const retry = this.retryAt[name];
@@ -682,7 +690,9 @@ export class Tasks {
                     ? await this.followUps.checkConnections()
                     : name === "tags"
                       ? await this.tagWithClaude(report)
-                      : await this.refreshActivity(undefined, report);
+                      : name === "ssi"
+                        ? await this.readSsi(report)
+                        : await this.refreshActivity(undefined, report);
       delete this.retryAt[name];
       Object.assign(task, { ok: true, message, last: Date.now() });
       Object.assign(run, { ok: true, message });
@@ -706,6 +716,15 @@ export class Tasks {
       await this.log(run);
       await this.plan();
     }
+  }
+
+  /** Opens your own pages, and nobody else's, for the SSI estimate. */
+  private async readSsi(report: Report): Promise<string> {
+    const { store, browsers } = this.deps;
+    const pages = await browsers.read((reader) => reader.mine(report));
+    const reading = toReading(pages, Date.now());
+    await store.saveSsi({ reading });
+    return `Read your LinkedIn profile, ${reading.connections ?? "your"} connections and the last 90 days of activity`;
   }
 
   // ———————————————————————————————————————— activity

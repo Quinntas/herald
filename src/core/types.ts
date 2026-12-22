@@ -1,3 +1,5 @@
+import type { SsiState } from "./ssi.ts";
+
 /**
  * Everything the web app shows comes in one snapshot of these shapes. The server owns them; the
  * page reads them from memory, so moving between screens never waits on the network.
@@ -399,6 +401,8 @@ export type TaskName =
   | "connections"
   /** Tags the jobs already in the list. Runs when asked. */
   | "tags"
+  /** Reads your own LinkedIn pages for the SSI estimate. Weekly, once you ran it yourself. */
+  | "ssi"
   | "activity";
 
 /** How far a running task is. `total` is 1 to 100; `step` says what is happening in words. */
@@ -586,6 +590,7 @@ export interface Snapshot {
   runs: Run[];
   tasks: Record<TaskName, TaskState>;
   connections: Connections;
+  ssi: SsiState;
 }
 
 export const TOPIC_LABEL: Record<PostTopic, string> = {

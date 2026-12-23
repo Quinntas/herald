@@ -194,6 +194,11 @@ const settingsSchema: z.ZodType<Partial<Settings>> = z
         getonbrd: z.boolean(),
         arbeitnow: z.boolean(),
         yc: z.boolean(),
+        micro1: z.boolean(),
+        mercor: z.boolean(),
+        arc: z.boolean(),
+        alignerr: z.boolean(),
+        braintrust: z.boolean(),
         strider: z.boolean(),
       }),
     }),
@@ -208,6 +213,7 @@ const settingsSchema: z.ZodType<Partial<Settings>> = z
         )
         .max(200),
     }),
+    fill: z.object({ auto: z.boolean(), invent: z.boolean() }),
     cvs: z
       .array(
         z.object({
@@ -800,9 +806,39 @@ export function createApp(options: AppOptions) {
             key: z.string().max(40),
             now: text(20_000),
             note: text(1000),
+            invent: z.boolean().default(false),
           }),
         );
-        return json(await filler.redraft(input.step, input.key, input.now, input.note));
+        return json(
+          await filler.redraft(input.step, input.key, input.now, input.note, input.invent),
+        );
+      }
+      case "POST /api/fill/find": {
+        const input = await body(
+          request,
+          z.object({ step: z.number().int(), key: z.string().max(40), text: text(200).min(1) }),
+        );
+        return json({ options: await filler.find(input.step, input.key, input.text) });
+      }
+      case "POST /api/fill/auto": {
+        const input = await body(
+          request,
+          z.object({
+            step: z.number().int(),
+            on: z.boolean(),
+            values: fillValues.default({}),
+          }),
+        );
+        await filler.setAuto(input.step, input.on, input.values);
+        return ok();
+      }
+      case "POST /api/fill/invent": {
+        const input = await body(
+          request,
+          z.object({ on: z.boolean(), values: fillValues.default({}) }),
+        );
+        filler.setInvent(input.on, input.values);
+        return ok();
       }
       case "POST /api/fill/edit":
         filler.edit((await body(request, z.object({ step: z.number().int() }))).step);

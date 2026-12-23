@@ -162,6 +162,12 @@ export type JobSource =
   | "arbeitnow"
   /** Y Combinator's job lists and directory: startups, with team size and equity. */
   | "yc"
+  /** Turing's competitors: networks that place vetted engineers in contract work. */
+  | "micro1"
+  | "mercor"
+  | "arc"
+  | "alignerr"
+  | "braintrust"
   /** A form you gave Herald the address of. */
   | "added"
   /** Invitations to you on app.onstrider.com, each with a form to fill in before a deadline. */
@@ -284,13 +290,17 @@ export interface FillField {
   required: boolean;
   /** Empty for a list that only shows its options once you type. */
   options: string[];
+  /** A list to type in, which may offer more than `options` once you do. */
+  search: boolean;
   limit: number | null;
   value: FillValue;
-  /** Who answered. "page": it was already on the page. */
-  from: "profile" | "cv" | "saved" | "page" | "you" | "redraft" | null;
+  /** Who answered. "page": it was already on the page. "invented": Claude made it up. */
+  from: "profile" | "cv" | "saved" | "page" | "you" | "redraft" | "invented" | null;
   basis: string;
   /** Not something to be answered for you: consent, race, health, identity numbers. */
   personal: boolean;
+  /** Something from your private list that the answer gives away. */
+  warning: string | null;
   /** Whether the page holds the answer now. Null: not typed in yet. */
   filled: boolean | null;
   problem: string | null;
@@ -300,6 +310,8 @@ export interface FillButton {
   key: string;
   label: string;
   kind: "submit" | "next" | "open" | "other";
+  /** How many the page has with these words. */
+  times: number;
 }
 
 /**
@@ -335,6 +347,14 @@ export interface FillSession {
   email: string | null;
   /** It is applied to by email after all: the window is gone, and the job holds the email. */
   byEmail: boolean;
+  /** Auto apply: Herald goes on by itself, up to sending, and stops where it needs you. */
+  auto: boolean;
+  /** Why auto apply stopped. */
+  paused: string | null;
+  /** Claude may make up what nothing you gave answers. */
+  invent: boolean;
+  /** The page confirmed it, and the job is marked as applied. */
+  applied: boolean;
 }
 
 /** Something you answered yourself on a form, given to Claude the next time it is asked. */
@@ -656,6 +676,8 @@ export interface Settings {
     everyHours: number;
     answers: SavedAnswer[];
   };
+  /** How a new application form starts. Both can be changed while it is open. */
+  fill: Pick<FillSession, "auto" | "invent">;
   cvs: Cv[];
   llm: {
     model: string;
@@ -783,6 +805,10 @@ export const STYLES: Record<PostStyle, { name: string; look: string; writing: st
 };
 export const STYLE_NAMES = Object.keys(STYLES) as PostStyle[];
 
+/** Networks like Turing, read as a step of their own. */
+export const TALENT = ["micro1", "mercor", "arc", "alignerr", "braintrust"] as const;
+export type TalentSource = (typeof TALENT)[number];
+
 export const SOURCE_LABEL: Record<JobSource, string> = {
   linkedin: "LinkedIn Jobs",
   "linkedin-posts": "LinkedIn posts",
@@ -796,6 +822,11 @@ export const SOURCE_LABEL: Record<JobSource, string> = {
   getonbrd: "Get on Board",
   arbeitnow: "Arbeitnow",
   yc: "YC startups",
+  micro1: "micro1",
+  mercor: "Mercor",
+  arc: "Arc.dev",
+  alignerr: "Alignerr",
+  braintrust: "Braintrust",
   added: "Added by you",
   strider: "Strider",
 };

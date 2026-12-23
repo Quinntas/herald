@@ -139,11 +139,17 @@ export const DEFAULT_SETTINGS: Settings = {
       getonbrd: true,
       arbeitnow: false,
       yc: true,
+      micro1: true,
+      mercor: true,
+      arc: true,
+      alignerr: true,
+      braintrust: true,
       // Does nothing until Herald's Firefox is signed in there.
       strider: true,
     },
   },
   strider: { everyHours: 4, answers: [] },
+  fill: { auto: false, invent: false },
   cvs: [],
   llm: { model: "claude-opus-5-6", effort: "medium" },
   notifyByEmail: true,
@@ -277,6 +283,7 @@ export class Store {
         sources: { ...d.jobs.sources, ...saved.jobs?.sources },
       },
       strider: { ...d.strider, ...saved.strider },
+      fill: { ...d.fill, ...saved.fill },
       llm: { ...d.llm, ...saved.llm },
     };
   }

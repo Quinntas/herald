@@ -1,4 +1,11 @@
-import type { Contact, FillButton, FillField, FillValue, SavedAnswer } from "./types.ts";
+import type {
+  Contact,
+  FillButton,
+  FillField,
+  FillSession,
+  FillValue,
+  SavedAnswer,
+} from "./types.ts";
 import { questionKey } from "./form.ts";
 
 /** What Herald can answer on any application form without asking anyone, and what it never may. */
@@ -14,7 +21,7 @@ export const plainLabel = (label: string) =>
 
 /** Numbers that open accounts. Typed by you each time, kept nowhere. */
 const SECRET =
-  /\b(social security|ssn|passport|cpf|cnpj|rg|sin|tax(payer)? id|national id|identity (number|card)|driver.?s? licen[cs]e|bank|iban|account number|credit card|card number|cvv|password|senha|passaporte|conta banc[aá]ria)\b/i;
+  /\b(social security|ssn|passport|cpf|cnpj|rg|sin|tax(payer)? id|national id|identity (number|card)|driver.?s? licen[cs]e|bank|iban|account number|credit card|card number|cvv|password|senha|passaporte|conta banc[aá]ria|(verification|confirmation|security|access|one-?time|\d-?digit) (pass)?code|one-?time (password|pin)|otp|c[oó]digo de (verifica|confirma|seguran)\w*)\b/i;
 /** About who you are, not what you do. Asked for statistics, and nobody's to guess. */
 const ABOUT_YOU =
   /\b(race(?! condition)|racial|hispanic|latin[oax]|citizen(ship)?|ethnic\w*|gender|sex|sexual|pronouns?|transgender|lgbt\w*|disabilit(y|ies)|disabled|veteran|religio\w*|marital|date of birth|birth ?date|birthday|age|nationality|ra[cç]a|etnia|g[eê]nero|defici[eê]ncia|data de nascimento|estado civil|orienta[cç][aã]o)\b/i;
@@ -37,6 +44,23 @@ const WRITTEN =
 export const canRedraft = (field: Pick<FillField, "type" | "label" | "personal">) =>
   !field.personal &&
   (field.type === "long" || (field.type === "text" && WRITTEN.test(field.label)));
+
+/**
+ * Never made up, whoever asks: being wrong on these is not a matter of wording. Who may work
+ * where or lives there, what the law wants declared, and papers somebody else gives out.
+ */
+const NOT_TO_INVENT =
+  /\b(authori[sz](ed|ation)|right to work|work permit|visa|sponsor\w*|clearance|convict\w*|criminal|felony|background check|non-?compete|licen[cs]es?|certificat\w*|certified|degree|diploma|gpa|residen(ts?|ce|cy)|immigration|legally|eligible to|employment agreements?|(previously|ever) (been )?(worked|employed)|autoriza[cç][aã]o|visto|antecedentes)\b/i;
+/** Neither are the bare facts of a CV, which the company can look up. */
+const CV_FACT =
+  /\b(years?|anos) (of|with|using|in|working|de|com)\b|\bhow many years\b|\bquantos anos\b|^(your )?(current|most recent|last|previous) (company|employer|(job )?title|role|position)$/i;
+
+/** Whether Claude may make up an answer to this, when you let it. */
+export const canInvent = (field: Pick<FillField, "type" | "label" | "personal">) =>
+  !field.personal &&
+  ["text", "long", "number", "date", "choice", "many"].includes(field.type) &&
+  !NOT_TO_INVENT.test(field.label) &&
+  !CV_FACT.test(field.label);
 
 const web = (link: string) => (/^https?:\/\//i.test(link) ? link : `https://${link}`);
 
@@ -88,7 +112,7 @@ export function basicAnswer(
 
 /** An answer you gave to the same question before, when it still fits this field. */
 export function savedAnswer(
-  field: Pick<FillField, "label" | "type" | "options">,
+  field: Pick<FillField, "label" | "type" | "options"> & { search?: boolean },
   saved: SavedAnswer[],
 ): FillValue {
   const key = questionKey(plainLabel(field.label));
@@ -114,9 +138,56 @@ export function optionFor(options: string[], text: string): string | null {
   return close.length === 1 ? (close[0] ?? null) : null;
 }
 
+/**
+ * The row meant by a text among what a page offers while you type. Pages write a place their own
+ * way, "Recife, State of Pernambuco, Brazil" for "Recife, Brazil", so every word has to be there
+ * and the shortest such row wins. One word alone fits too many: it has to be the only one.
+ */
+export function rowFor(rows: string[], text: string): string | null {
+  const direct = optionFor(rows, text);
+  if (direct) return direct;
+  const wordsOf = (value: string) => same(value).split(" ").filter(Boolean);
+  const wanted = wordsOf(text);
+  if (!wanted.length) return null;
+  const holding = rows
+    .map((row) => ({ row, words: wordsOf(row) }))
+    // "Recife, Pernambuco, BRA" is in Brazil: a short last word may stand for the country.
+    .filter(({ words }) => {
+      const code = words.at(-1) ?? "";
+      return wanted.every(
+        (word, index) =>
+          words.includes(word) || (index > 0 && code.length === 3 && word.startsWith(code)),
+      );
+    })
+    .sort((a, b) => a.words.length - b.words.length);
+  if (wanted.length === 1) return holding.length === 1 ? (holding[0]?.row ?? null) : null;
+  const [first, second] = holding;
+  if (first) return first.words.length === second?.words.length ? null : first.row;
+  // "Federal University of Pernambuco (UFPE)" where the page leaves the short name out.
+  const within = rows.filter((row) => {
+    const words = wordsOf(row);
+    return words.length > 1 && words.every((word, index) => word === wanted[index]);
+  });
+  return within.length === 1 ? (within[0] ?? null) : null;
+}
+
+/** Whether a row starts with, or has in it, the word a text starts with. */
+export const isAbout = (row: string, text: string) => {
+  const [first = ""] = same(text).split(" ");
+  return first.length > 1 && same(row).split(" ").includes(first);
+};
+
+/** What to type to find it: all of it, then less, since many lists know only the start. */
+export function queriesFor(text: string): string[] {
+  const whole = text.trim();
+  const start = whole.split(/[,(–—]| - /)[0]?.trim() ?? "";
+  const word = start.split(/\s+/)[0] ?? "";
+  return [...new Set([whole, start, ...(word.length > 3 ? [word] : [])])].filter(Boolean);
+}
+
 /** An answer in the form the field takes, or null when it is not one the field can hold. */
 export function fitValue(
-  { type, options }: Pick<FillField, "type" | "options">,
+  { type, options, search }: Pick<FillField, "type" | "options"> & { search?: boolean },
   values: string[],
 ): FillValue {
   const text = (values[0] ?? "").trim();
@@ -125,7 +196,9 @@ export function fitValue(
     return chosen.length ? [...new Set(chosen)] : null;
   }
   if (!text) return null;
-  if (type === "choice") return options.length ? optionFor(options, text) : text;
+  // A list to search holds more than it shows at first, so what is not there may still be found.
+  if (type === "choice")
+    return options.length ? (optionFor(options, text) ?? (search ? text : null)) : text;
   if (type === "check") return /^(yes|no)$/i.test(text) ? text.toLowerCase() : null;
   if (type === "number") return /^-?\d+([.,]\d+)?$/.test(text) ? text.replace(",", ".") : null;
   if (type === "date") return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : null;
@@ -168,6 +241,68 @@ export function buttonKind(label: string, sends: boolean, hasFields: boolean): F
   if (NEXT.test(label)) return "next";
   if (hasFields && (sends || OPEN.test(label))) return "submit";
   return OPEN.test(label) ? "open" : "other";
+}
+
+/** Goes through another site's account, or puts it off. */
+const ASIDE = /\b(with|via|using|com|con|later|depois)\b/i;
+
+export type AutoStep =
+  | { does: "fill" }
+  | { does: "press"; button: FillButton }
+  | { does: "done" }
+  | { does: "stop"; why: string };
+
+/**
+ * What auto apply does next. It goes on only when nothing is left to you and there is one button
+ * it can mean; anything else stops it, and it never presses a button that sends twice.
+ */
+export function autoStep(
+  session: Pick<
+    FillSession,
+    "phase" | "fields" | "buttons" | "says" | "yours" | "error" | "closed" | "pressed"
+  >,
+  /** `sent`: a button that sends was pressed. `unseen`: made-up answers you have not looked at. */
+  { sent, unseen }: { sent: boolean; unseen: string[] },
+): AutoStep {
+  const { phase, fields, says, yours, error } = session;
+  const stop = (why: string): AutoStep => ({ does: "stop", why });
+  const names = (some: string[]) =>
+    `${some.slice(0, 3).join(", ")}${some.length > 3 ? ` and ${some.length - 3} more` : ""}`;
+  if (session.closed) return stop(error ?? "The window was closed");
+  if (error) return stop(error);
+  if (phase === "next" && says?.good)
+    return sent ? { does: "done" } : stop("The page says it is done. Look at it before you go on");
+  if (yours) return stop(yours);
+  if (phase === "answers") {
+    const open = fields.filter((field) => fillProblem(field, field.value) ?? field.problem);
+    if (open.length) return stop(`Left to you: ${names(open.map((field) => field.label))}`);
+    const named = fields.filter((field) => field.warning);
+    if (named.length)
+      return stop(`Check what it gives away: ${names(named.map((field) => field.label))}`);
+    if (unseen.length) return stop(`Claude made these up, so look at them first: ${names(unseen)}`);
+    return { does: "fill" };
+  }
+  if (says) return stop(`The page says: ${says.text}`);
+  const undone = fields.filter((field) => field.problem);
+  if (undone.length) return stop(`Not filled in: ${names(undone.map((field) => field.label))}`);
+  const plain = session.buttons.filter((button) => !ASIDE.test(button.label));
+  for (const kind of ["submit", "next", "open"] as const) {
+    // Before anything is filled in, a button that sends belongs to something else on the page.
+    if (kind === "submit" && !fields.length && !session.pressed.length) continue;
+    if (kind === "open" && fields.length) continue;
+    const some = plain.filter((button) => button.kind === kind);
+    const [button] = some;
+    if (!button) continue;
+    if (new Set(some.map(({ label }) => label.toLowerCase())).size > 1)
+      return stop(`Choose the button to press: ${names(some.map(({ label }) => label))}`);
+    // One above and one below a posting are the same. More belong to a list of openings.
+    if (kind === "open" && button.times > 2)
+      return stop(`This page has ${button.times} “${button.label}” buttons. Open the one you mean`);
+    if (kind === "submit" && sent)
+      return stop("The page does not say whether it went out. Look at it before you press again");
+    return { does: "press", button };
+  }
+  return stop("No button leads on from here. Go on in the window, then read the page again");
 }
 
 /** The opening is gone, in the words of its own page. */

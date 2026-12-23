@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { firefox, type Browser } from "playwright";
-import type { Connections, FillSession, FillValue, Job } from "../core/types.ts";
+import type { ActivityItem, Connections, FillSession, FillValue, Job } from "../core/types.ts";
 import { openDb } from "./db/client.ts";
 import { Filler } from "./filler.ts";
 import { DEFAULT_SETTINGS, Store } from "./store.ts";
@@ -80,6 +80,44 @@ const PAGES: Record<string, string> = {
         setTimeout(() => (up.innerHTML = 'Resume * <p>' + name + '</p><button type="button">Remove</button>'), 3000); };</script>`,
   "/picky": `<form onsubmit="event.preventDefault();const e=this.email;e.setAttribute('aria-invalid','true');document.querySelector('#say').innerHTML='<p role=alert>Use your work email</p>'">
       <label>Email *<input name="email"></label><div id="say"></div><button>Submit</button></form>`,
+  // Boxes that keep only what is picked from the list they offer while you type.
+  "/lists": `<form method="post" action="/sent" enctype="multipart/form-data">
+      <label for="town">Location *</label><div><input id="town" name="town" autocomplete="off"><div class="dropdown-container"><div class="dropdown-results"></div><div style="display:none">Nothing found</div></div></div>
+      <label for="school">School *</label><div><input id="school" name="school" role="combobox" aria-autocomplete="list" autocomplete="off"><div class="dropdown"></div></div>
+      <label id="tz">Time zone *</label><div role="combobox" aria-haspopup="listbox"><input id="zone" name="zone" aria-labelledby="tz" aria-autocomplete="list"><div class="menu"></div></div>
+      <label id="lv">Level *</label><button type="button" id="level" aria-haspopup="listbox" aria-labelledby="lv level">Select</button><input type="hidden" name="level"><ul id="levels" role="listbox" hidden><li role="option">Junior</li><li role="option">Senior</li></ul>
+      <label>Main language *<input name="lang" list="langs"></label><datalist id="langs"><option>Go</option><option>Rust</option></datalist>
+      <button>Submit</button></form>
+    <script>
+      const lookUp = (id, all) => { const box = document.getElementById(id), next = box.nextElementSibling, list = next.firstElementChild || next; let picked = '';
+        box.oninput = () => { picked = ''; list.innerHTML = '<div class="item">Loading…</div>'; const text = box.value.toLowerCase();
+          setTimeout(() => { list.innerHTML = ''; if (!text || text !== box.value.toLowerCase()) return;
+            for (const name of all.filter((it) => it.toLowerCase().startsWith(text))) {
+              const row = Object.assign(document.createElement('div'), { className: id === 'town' ? 'place' : 'item', textContent: name });
+              row.onmousedown = (event) => { event.preventDefault(); picked = box.value = name; list.innerHTML = ''; };
+              list.append(row); } }, 250); };
+        box.onblur = () => { box.value = picked; list.innerHTML = ''; }; };
+      lookUp('town', ['Recife, State of Pernambuco, Brazil', 'Recife Antigo, Recife, State of Pernambuco, Brazil', 'Lisbon, Portugal']);
+      lookUp('school', ['Federal University of Bahia', 'Federal University of Pernambuco', 'Other']);
+      lookUp('zone', ['UTC-03:00 Recife', 'UTC+00:00 Lisbon']);
+      // While its list is open, this one hides every other question from readers.
+      const school = document.querySelector('#school'), others = [...document.querySelectorAll('label,input,button')].filter((it) => it !== school);
+      const hide = (on) => { school.setAttribute('aria-expanded', on); for (const it of others) on ? it.setAttribute('aria-hidden', 'true') : it.removeAttribute('aria-hidden'); };
+      school.addEventListener('input', () => hide(true));
+      school.onkeydown = (event) => { if (event.key === 'Escape') hide(false); };
+      school.nextElementSibling.addEventListener('mousedown', () => hide(false));
+      const level = document.querySelector('#level'), levels = document.querySelector('#levels');
+      level.onclick = () => (levels.hidden = !levels.hidden);
+      levels.onclick = (event) => { level.textContent = level.nextElementSibling.value = event.target.textContent; levels.hidden = true; };
+    </script>`,
+  "/auto": `<h1>Backend Engineer</h1><p>Build payments in Go.</p><a href="/auto-1" role="button">Apply now</a>`,
+  "/auto-1": `<form action="/auto-2"><label>Full name *<input name="name"></label><button>Continue</button><button type="button">Continue with Google</button></form>`,
+  "/auto-2": `<form method="post" action="/sent" enctype="multipart/form-data"><label>Email *<input name="email"></label>
+      <label>Tell us about a hard bug *<textarea name="bug"></textarea></label><button>Submit application</button></form>`,
+  "/consent": `<form method="post" action="/sent"><label>Email *<input name="email"></label><label><input type="checkbox" required>I agree to the terms of use *</label><button>Submit</button></form>`,
+  "/silent": `<form onsubmit="event.preventDefault();window.times=(window.times||0)+1;document.title=window.times"><label>Email *<input name="email"></label><button>Submit</button></form>`,
+  "/openings": `<h1>Openings</h1>${["a", "b", "c"].map((it) => `<p>Engineer ${it}</p><a href="/auto-1?${it}">Apply</a>`).join("")}`,
+  "/code": `<form><p>We sent a code to your email.</p><label>Verification code<input name="code"></label><button>Continue</button></form>`,
 };
 
 let browser: Browser;
@@ -93,6 +131,7 @@ let asked: { system: string; prompt: string }[] = [];
 let statuses: string[][] = [];
 let drafts: string[][] = [];
 let answers: object[] = [];
+let work: ActivityItem[] = [];
 
 beforeAll(async () => {
   folder = mkdtempSync(join(tmpdir(), "herald-filler-"));
@@ -138,7 +177,7 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
-  [received, asked, statuses, drafts, answers] = [[], [], [], [], []];
+  [received, asked, statuses, drafts, answers, work] = [[], [], [], [], [], []];
   store = new Store(db);
   const real = new Tasks({ store } as ConstructorParameters<typeof Tasks>[0]);
   store.connections = async () => ({}) as Connections;
@@ -168,6 +207,7 @@ beforeEach(async () => {
       setJobStatus: async (...args: string[]) => void statuses.push(args),
       jobByEmail: real.jobByEmail.bind(real),
       draftApplication: async (...args: string[]) => void drafts.push(args),
+      recentWork: async () => work,
     },
     llm: {
       mode: "cli",
@@ -307,12 +347,14 @@ test("writes an answer again with what you say, and types it in only once approv
   expect(await filler.redraft(state.step, left, "", "")).toEqual({
     value: null,
     why: "Only you know why",
+    warning: null,
+    invented: false,
   });
   answers = [
     { number: 1, known: true, source: "you", values: ["The team was closed."], why: "You said so" },
   ];
   const draft = await filler.redraft(state.step, left, "Old words", "the team was closed");
-  expect(draft).toEqual({ value: "The team was closed.", why: "You said so" });
+  expect(draft).toMatchObject({ value: "The team was closed.", why: "You said so" });
   const prompt = asked.at(-1)?.prompt ?? "";
   expect(prompt).toContain("Old words");
   expect(prompt).toContain("the team was closed");
@@ -467,7 +509,7 @@ test("a page that only takes emails becomes an email, cookie window or not", asy
   expect((await open("/by-email")).jobId).toBe(state.jobId);
   await store.saveJob({ ...(found?.job as Job), status: "sent" });
   expect((await open("/by-email")).error).toContain("already applied");
-});
+}, 60_000);
 
 test("with a form and an address, the form opens and the email is one press away", async () => {
   const state = await open("/either");
@@ -478,8 +520,199 @@ test("with a form and an address, the form opens and the email is one press away
   expect(next).toMatchObject({ byEmail: true, error: null });
   expect((await store.job(next.jobId ?? ""))?.job.applyPage).toBe("form");
   expect(received).toEqual([]);
-});
+}, 60_000);
 
 test("a list of openings does not pick an address for you", async () => {
   expect(await open("/many")).toMatchObject({ byEmail: false, email: null });
-});
+}, 60_000);
+
+const item = (state: FillSession, label: string) => {
+  const found = state.fields.find((field) => field.label === label);
+  if (!found) throw new Error(`No ${label} among ${state.fields.map((it) => it.label).join(", ")}`);
+  return found;
+};
+
+test("types in a list, then picks the right one of what it offers", async () => {
+  let state = await open("/lists");
+  expect(state.fields.map(({ label, type, search }) => [label, type, search])).toEqual([
+    ["Location", "text", false],
+    ["School", "choice", true],
+    ["Time zone", "choice", true],
+    ["Level", "choice", false],
+    ["Main language", "choice", false],
+  ]);
+  expect(item(state, "Level").options).toEqual(["Junior", "Senior"]);
+  expect(item(state, "Main language").options).toEqual(["Go", "Rust"]);
+
+  // You can see what the page has before you choose, and looking changes nothing on it.
+  const school = item(state, "School").key;
+  expect(await filler.find(state.step, school, "federal")).toEqual([
+    "Federal University of Bahia",
+    "Federal University of Pernambuco",
+  ]);
+  expect(await filler.find(state.step, school, "Harvard")).toEqual([]);
+  expect(await browser.contexts().at(-1)?.pages()[0]?.inputValue("#school")).toBe("");
+
+  state = await approve({
+    Location: "Recife, Brazil",
+    School: "Federal University",
+    "Time zone": "UTC-03:00",
+    Level: "Senior",
+    "Main language": "Go",
+  });
+  // Two schools fit, so it is yours to say which. The rest is in, in the page's own words.
+  expect(state.phase).toBe("answers");
+  expect(item(state, "School")).toMatchObject({
+    filled: false,
+    problem: "Pick the one you mean",
+    options: ["Federal University of Bahia", "Federal University of Pernambuco"],
+  });
+  expect(shown(state)).toMatchObject({
+    Location: "Recife, State of Pernambuco, Brazil",
+    "Time zone": "UTC-03:00 Recife",
+  });
+  state = await approve({ School: "Federal University of Pernambuco" });
+  expect(state.phase).toBe("next");
+  expect(state.fields.map((field) => [field.label, field.filled, field.problem])).toEqual(
+    state.fields.map((field) => [field.label, true, null]),
+  );
+  await press("Submit");
+  expect(received).toEqual([
+    {
+      town: "Recife, State of Pernambuco, Brazil",
+      school: "Federal University of Pernambuco",
+      zone: "UTC-03:00 Recife",
+      level: "Senior",
+      lang: "Go",
+    },
+  ]);
+}, 90_000);
+
+test("says so when a list has nothing like the answer", async () => {
+  await open("/lists");
+  const state = await approve({ School: "Oxford" });
+  expect(item(state, "School")).toMatchObject({
+    filled: false,
+    problem: "Not in its list. Pick it in the window",
+  });
+}, 60_000);
+
+/** Waits until auto apply has stopped by itself. */
+const stopped = async () => {
+  const until = Date.now() + 40_000;
+  while (filler.state?.auto || filler.state?.phase === "working") {
+    if (Date.now() > until) throw new Error(`Still ${filler.state.doing}`);
+    await Bun.sleep(50);
+  }
+  return filler.state as FillSession;
+};
+const byItself = async (path: string, invent = false) => {
+  await store.saveSettings({ ...(await store.settings()), fill: { auto: true, invent } });
+  await filler.start({ url: `${server.url.origin}${path}`, jobId: null });
+  return stopped();
+};
+const BUG = "A retry sent the same payment twice, so I gave each request a key of its own.";
+
+test("applies by itself, from the posting to the confirmation", async () => {
+  work = [{ id: "pr-1", kind: "pr", repo: "ana/ledger", title: "Stop double payments", detail: "Idempotency keys", at: 1, url: null, takeaway: null, usedBy: null } as unknown as ActivityItem]; // prettier-ignore
+  answers = [{ number: 1, known: true, source: "pr-1", values: [BUG], why: "", invented: false }];
+  const state = await byItself("/auto");
+  expect(state).toMatchObject({
+    applied: true,
+    paused: null,
+    error: null,
+    pressed: ["Apply now", "Continue", "Submit application"],
+  });
+  expect(received).toEqual([{ email: "ana@example.com", bug: BUG }]);
+  expect((await store.snapshot()).jobs).toMatchObject([{ source: "added", status: "applied" }]);
+  // Claude had the work the posts are written from.
+  expect(asked.at(-1)?.prompt).toContain("Stop double payments");
+}, 60_000);
+
+test("made-up answers are asked for only when you allow it, and wait for you to see them", async () => {
+  answers = [{ number: 1, known: false, source: "", values: [BUG], why: "All of it", invented: true }]; // prettier-ignore
+  let state = await byItself("/auto-2");
+  expect(state.paused).toBe("Left to you: Tell us about a hard bug");
+  expect(item(state, "Tell us about a hard bug").value).toBeNull();
+  expect(asked[0]?.prompt).not.toContain("may be made up");
+  await filler.close();
+
+  state = await byItself("/auto-2", true);
+  expect(asked.at(-1)?.prompt).toContain("may be made up");
+  expect(item(state, "Tell us about a hard bug")).toMatchObject({ value: BUG, from: "invented" });
+  expect(state.paused).toContain("Claude made these up");
+  expect(received).toEqual([]);
+  // Approved as you saw it, it goes on by itself.
+  await filler.setAuto(state.step, true);
+  expect(await stopped()).toMatchObject({ applied: true, paused: null });
+  expect(received).toEqual([{ email: "ana@example.com", bug: BUG }]);
+}, 60_000);
+
+test("one answer can be made up, and what must be true cannot", async () => {
+  const state = await open("/");
+  await press("Apply now");
+  const key = (label: string) => item(filler.state ?? state, label).key;
+  const { step } = await ready();
+  answers = [{ number: 1, known: false, source: "", values: ["The project ended."], why: "A guess", invented: true }]; // prettier-ignore
+  expect(
+    await filler.redraft(step, key("Why did you leave your last job?"), "", "", true),
+  ).toMatchObject({
+    value: "The project ended.",
+    invented: true,
+  });
+  for (const label of [
+    "Do you need a visa?",
+    "Years with Go",
+    "Gender",
+    "I agree to the privacy policy",
+  ])
+    await expect(filler.redraft(step, key(label), "", "", true)).rejects.toThrow("yours");
+}, 60_000);
+
+test("words you keep private stop it, and are named", async () => {
+  await store.saveSettings({
+    ...(await store.settings()),
+    privacy: { ...DEFAULT_SETTINGS.privacy, blockedTerms: ["Bluebird"] },
+  });
+  answers = [{ number: 1, known: true, source: "work", values: ["I rebuilt Bluebird."], why: "", invented: false }]; // prettier-ignore
+  const state = await byItself("/auto-2");
+  expect(item(state, "Tell us about a hard bug").warning).toContain("“Bluebird”");
+  expect(state.paused).toContain("Check what it gives away");
+  expect(received).toEqual([]);
+}, 60_000);
+
+test("stops for what only you can do", async () => {
+  for (const [path, why] of [
+    ["/consent", "Left to you: I agree to the terms of use"],
+    ["/framed", "password"],
+    ["/code", "sent you a code"],
+    ["/openings", "Open the one you mean"],
+    ["/closed", "The page says: This job posting is closed."],
+  ] as const) {
+    const state = await byItself(path);
+    expect([path, state.paused?.includes(why), state.applied]).toEqual([path, true, false]);
+    await filler.close();
+  }
+  expect(received).toEqual([]);
+}, 90_000);
+
+test("never sends twice when the page says nothing", async () => {
+  const state = await byItself("/silent");
+  expect(state).toMatchObject({ applied: false, pressed: ["Submit"] });
+  expect(state.paused).toContain("does not say whether it went out");
+  await filler.setAuto(state.step, true);
+  await stopped();
+  expect(await browser.contexts().at(-1)?.pages()[0]?.title()).toBe("1");
+  expect(statuses).toEqual([]);
+}, 60_000);
+
+test("stopping it leaves the next button to you", async () => {
+  await store.saveSettings({ ...(await store.settings()), fill: { auto: true, invent: false } });
+  await filler.start({ url: `${server.url.origin}/silent`, jobId: null });
+  while (!filler.state?.doing.startsWith("Filling")) await Bun.sleep(10);
+  await filler.setAuto(0, false);
+  const state = await ready();
+  await Bun.sleep(300);
+  expect(state).toMatchObject({ auto: false, phase: "next", pressed: [] });
+  expect(await browser.contexts().at(-1)?.pages()[0]?.title()).toBe("");
+}, 60_000);

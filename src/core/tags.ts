@@ -103,6 +103,11 @@ const SITES: [RegExp, JobSource][] = [
   [/(^|\.)getonbrd\.com$/, "getonbrd"],
   [/(^|\.)arbeitnow\.com$/, "arbeitnow"],
   [/(^|\.)onstrider\.com$/, "strider"],
+  [/(^|\.)micro1\.ai$/, "micro1"],
+  [/(^|\.)mercor\.com$/, "mercor"],
+  [/(^|\.)arc\.dev$/, "arc"],
+  [/(^|\.)alignerr\.com$/, "alignerr"],
+  [/(^|\.)usebraintrust\.com$/, "braintrust"],
 ];
 
 /** The site a job is posted on, read from its address. Works for every job ever found. */

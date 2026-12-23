@@ -7,11 +7,13 @@ import {
   MousePointerClick,
   Pencil,
   RefreshCw,
+  Search,
   Send,
+  Sparkles,
   X,
 } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
-import { canRedraft, fillProblem, formAddress, isEmpty } from "@core/fill.ts";
+import { canInvent, canRedraft, fillProblem, formAddress, isEmpty } from "@core/fill.ts";
 import type {
   Cv,
   FillButton,
@@ -24,6 +26,7 @@ import type {
 import { act, api, report, useSnapshot } from "../lib/data.ts";
 import { flushAll, useAutoGrow } from "../lib/hooks.ts";
 import { href, navigate } from "../lib/router.tsx";
+import { Toggle, useSettings } from "../ui/config.tsx";
 import { Button, cx, Dialog, Field, Input, Panel, Pill, Select, Textarea } from "../ui/kit.tsx";
 import { WorkProgress } from "../ui/progress.tsx";
 import { EmailPanel, useDescription, useRun } from "./application-email.tsx";
@@ -119,6 +122,7 @@ function JobEmail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
 function Start() {
   const [address, setAddress] = useState("");
   const [busy, setBusy] = useState(false);
+  const fill = useSettings("fill");
   const checked = address.trim() ? formAddress(address) : null;
   const problem = checked && "problem" in checked ? checked.problem : null;
   return (
@@ -129,6 +133,7 @@ function Start() {
           event.preventDefault();
           if (!checked || problem) return;
           setBusy(true);
+          await flushAll();
           await openForm({ address });
           setBusy(false);
         }}
@@ -162,12 +167,21 @@ function Start() {
             </div>
           )}
         </Field>
+        <div className="mt-5">
+          <Modes auto={fill.value.auto} invent={fill.value.invent} onChange={fill.patch} />
+        </div>
         <ol className="mt-5 space-y-2 text-soft">
           {[
             "Herald opens the page in a window of its own and reads the form.",
-            "You check the answers here. What your CV does not say is left to you.",
-            "Once you approve, it types them in and shows you what the page holds.",
-            "Next and Submit are pressed only when you press them here.",
+            fill.value.auto
+              ? "It answers from your CV and your recent work, and stops for what is left to you."
+              : "You check the answers here. What your CV does not say is left to you.",
+            fill.value.auto
+              ? "It types the answers in and goes through the steps by itself."
+              : "Once you approve, it types them in and shows you what the page holds.",
+            fill.value.auto
+              ? "It sends the form once, and marks the job as applied when the page confirms it."
+              : "Next and Submit are pressed only when you press them here.",
           ].map((text, index) => (
             <li key={text} className="flex gap-3">
               <span className="tab text-faint">{index + 1}</span> {text}
@@ -179,9 +193,39 @@ function Start() {
   );
 }
 
+/** How far Herald may go by itself. Set before a form is opened, or while one is open. */
+function Modes({
+  auto,
+  invent,
+  onChange,
+}: {
+  auto: boolean;
+  invent: boolean;
+  onChange: (change: { auto?: boolean; invent?: boolean }) => void;
+}) {
+  return (
+    <div className="space-y-3 rounded-xl border px-3.5 py-3">
+      <Toggle
+        label="Auto apply"
+        checked={auto}
+        onChange={(on) => onChange({ auto: on })}
+        hint="Fills in, goes on and sends without asking. Stops for passwords, codes, captchas, consent and anything it cannot answer."
+      />
+      <Toggle
+        label="Let Claude make answers up"
+        checked={invent}
+        onChange={(on) => onChange({ invent: on })}
+        hint="Where your CV and work say nothing, it writes a likely scenario from them. Each one is marked, and auto apply waits until you have looked at them."
+      />
+    </div>
+  );
+}
+
 interface Redraft {
-  value: string | null;
+  value: FillValue;
   why: string;
+  warning: string | null;
+  invented: boolean;
 }
 
 /** What you typed and have not approved yet, so looking at another page does not lose it. */
@@ -199,7 +243,7 @@ function Session({ session }: { session: FillSession }) {
   /** What Claude said about the answers it wrote again, by question. */
   const [drafts, setDrafts] = useState<Record<string, Redraft>>({});
   const [writing, setWriting] = useState<string[]>([]);
-  const redraft = async (key: string, note: string) => {
+  const redraft = async (key: string, note: string, invent: boolean) => {
     const at = `${look}:${key}`;
     const now = values[key];
     setWriting((all) => [...all, at]);
@@ -209,6 +253,7 @@ function Session({ session }: { session: FillSession }) {
         key,
         now: typeof now === "string" ? now : "",
         note,
+        invent,
       });
       setDrafts((all) => ({ ...all, [at]: draft }));
       // Others may have been edited meanwhile, so only this one changes.
@@ -269,6 +314,18 @@ function Session({ session }: { session: FillSession }) {
               <X /> Close
             </Button>
           </div>
+          {!session.closed && !session.applied && (
+            <div className="mt-4">
+              <Modes
+                auto={session.auto}
+                invent={session.invent}
+                onChange={({ auto, invent }) => {
+                  if (auto !== undefined) void send("auto", { step, on: auto, values });
+                  if (invent !== undefined) void send("invent", { on: invent, values });
+                }}
+              />
+            </div>
+          )}
           {session.pressed.length > 0 && (
             <p className="mt-2 text-13 text-faint">Pressed so far: {session.pressed.join(", ")}</p>
           )}
@@ -292,6 +349,13 @@ function Session({ session }: { session: FillSession }) {
           </Notice>
         )}
         {session.yours && !session.closed && <Notice tone="warn">{session.yours}</Notice>}
+        {session.paused &&
+          !working &&
+          !session.closed &&
+          session.paused !== session.yours &&
+          session.paused !== session.error && (
+            <Notice tone="warn">Auto apply stopped. {session.paused}</Notice>
+          )}
         {session.says && !working && (
           <Notice tone={session.says.good ? "good" : "bad"}>
             {session.says.good ? "" : "The page says: "}
@@ -322,10 +386,14 @@ function Session({ session }: { session: FillSession }) {
                   cvs={settings.cvs}
                   onChange={(value) => change(field.key, value)}
                   draft={drafts[`${look}:${field.key}`]}
+                  onFind={async (text) =>
+                    (await api<{ options: string[] }>("fill/find", { step, key: field.key, text }))
+                      .options
+                  }
                   writing={writing.includes(`${look}:${field.key}`)}
                   onRedraft={
-                    connections.llm.mode !== "none" && canRedraft(field)
-                      ? (note) => redraft(field.key, note)
+                    connections.llm.mode !== "none" && (canRedraft(field) || canInvent(field))
+                      ? (note, invent) => redraft(field.key, note, invent)
                       : undefined
                   }
                 />
@@ -339,6 +407,15 @@ function Session({ session }: { session: FillSession }) {
               >
                 <Check /> Approve and fill in
               </Button>
+              {!session.auto && (
+                <Button
+                  disabled={busy || writing.length > 0 || left.length > 0}
+                  title={left.length ? "Answer what is left to you first" : undefined}
+                  onClick={() => void send("auto", { step, on: true, values })}
+                >
+                  <Send /> Approve and apply for me
+                </Button>
+              )}
               <Button
                 disabled={busy || writing.length > 0}
                 onClick={() => void send("read", { step, values })}
@@ -357,8 +434,13 @@ function Session({ session }: { session: FillSession }) {
         {session.phase === "next" && !session.closed && (
           <>
             {session.fields.length > 0 && <Filled fields={session.fields} cvs={settings.cvs} />}
-            <Panel title={sent ? "Sent" : "What next?"}>
-              {!sent && (
+            <Panel title={sent || session.applied ? "Sent" : "What next?"}>
+              {session.applied && (
+                <p className="mb-3 text-soft">
+                  The page confirmed it, and it is marked as applied.
+                </p>
+              )}
+              {!sent && !session.applied && (
                 <>
                   <p className="mb-3 text-soft">
                     {session.fields.length
@@ -396,7 +478,7 @@ function Session({ session }: { session: FillSession }) {
                     <Pencil /> Change answers
                   </Button>
                 )}
-                {session.pressed.length > 0 && (
+                {session.pressed.length > 0 && !session.applied && (
                   <Applied busy={busy} primary={Boolean(sent)} onClick={send} />
                 )}
                 <Button disabled={busy} onClick={() => void send("read")}>
@@ -565,8 +647,104 @@ const FROM: Record<NonNullable<FillField["from"]>, string> = {
   page: "Already on the page",
   you: "Your answer",
   redraft: "Written by Claude",
+  invented: "Made up by Claude, check it",
 };
 const NONE = "—";
+
+/** Offered as buttons up to here. A longer list only completes what you type. */
+const MOST_SHOWN = 30;
+
+/** For a box on the page that wants something typed and then one of its own options picked. */
+function Finder({
+  id,
+  field,
+  text,
+  onChange,
+  onFind,
+}: {
+  id: string;
+  field: FillField;
+  text: string;
+  onChange: (value: FillValue) => void;
+  onFind: (text: string) => Promise<string[]>;
+}) {
+  const [found, setFound] = useState<string[] | null>(null);
+  const [finding, setFinding] = useState(false);
+  const options = [...new Set(found ?? field.options)];
+  const find = async () => {
+    if (!text.trim() || finding) return;
+    setFinding(true);
+    try {
+      setFound(await onFind(text.trim()));
+    } catch (error) {
+      report(error);
+    } finally {
+      setFinding(false);
+    }
+  };
+  return (
+    <div className="space-y-2">
+      <div className="flex max-w-md gap-2">
+        <Input
+          id={id}
+          autoComplete="off"
+          list={options.length > MOST_SHOWN ? `${id}-list` : undefined}
+          placeholder="Type, then look it up in the page's list"
+          maxLength={200}
+          value={text}
+          onChange={(event) => onChange(event.target.value || null)}
+          onKeyDown={(event) => {
+            if (event.key !== "Enter") return;
+            event.preventDefault();
+            void find();
+          }}
+        />
+        <Button
+          className="h-10 max-md:h-11"
+          disabled={finding || !text.trim()}
+          onClick={() => void find()}
+        >
+          <Search /> {finding ? "Looking…" : "Look up"}
+        </Button>
+      </div>
+      {options.length > MOST_SHOWN ? (
+        <datalist id={`${id}-list`}>
+          {options.map((option) => (
+            <option key={option}>{option}</option>
+          ))}
+        </datalist>
+      ) : (
+        options.length > 0 && (
+          <div
+            className="flex flex-wrap gap-1.5"
+            role="group"
+            aria-label={`Options: ${field.label}`}
+          >
+            {options.map((option) => (
+              <button
+                key={option}
+                type="button"
+                aria-pressed={option === text}
+                onClick={() => onChange(option)}
+                className={cx(
+                  "min-h-8 rounded-lg border px-2.5 py-1 text-left text-13 text-soft hover:text-ink max-md:min-h-11",
+                  option === text && "border-accent bg-accent-wash text-accent-ink",
+                )}
+              >
+                {option}
+              </button>
+            ))}
+          </div>
+        )
+      )}
+      {found?.length === 0 && !finding && (
+        <p role="status" className="text-13 text-warn">
+          The page offers nothing for this. Try fewer letters, or another way to write it.
+        </p>
+      )}
+    </div>
+  );
+}
 
 function Question({
   field,
@@ -577,6 +755,7 @@ function Question({
   draft,
   writing,
   onRedraft,
+  onFind,
 }: {
   field: FillField;
   value: FillValue;
@@ -586,7 +765,9 @@ function Question({
   draft: Redraft | undefined;
   writing: boolean;
   /** Resolves to whether an answer came back. */
-  onRedraft: ((note: string) => Promise<boolean>) | undefined;
+  onRedraft: ((note: string, invent: boolean) => Promise<boolean>) | undefined;
+  /** What the page's own list offers for a text. */
+  onFind: (text: string) => Promise<string[]>;
 }) {
   const id = useId();
   const [note, setNote] = useState("");
@@ -595,7 +776,9 @@ function Question({
   const grow = useAutoGrow(text);
   const problem = edited || !field.problem ? fillProblem(field, value) : field.problem;
   const from = written
-    ? "redraft"
+    ? draft.invented
+      ? "invented"
+      : "redraft"
     : edited
       ? isEmpty(value, field.type)
         ? null
@@ -612,7 +795,15 @@ function Question({
       options={[{ value: NONE, label }, ...options]}
     />
   );
+  const warning = written ? draft.warning : edited ? null : field.warning;
+  const mayInvent = canInvent(field);
+  const isText = canRedraft(field);
+  const ask = async (invent: boolean) => {
+    if (!writing && onRedraft && (await onRedraft(note, invent))) setNote("");
+  };
   const editor = () => {
+    if (field.search)
+      return <Finder id={id} field={field} text={text} onChange={onChange} onFind={onFind} />;
     switch (field.type) {
       case "password":
         return <p className="text-13 text-soft">Type it in Herald's window. It stays there.</p>;
@@ -683,7 +874,7 @@ function Question({
           <Input
             id={id}
             className="max-w-md"
-            placeholder="Herald searches the page's list for this"
+            placeholder="Herald looks for this in the page's list"
             value={text}
             onChange={(event) => onChange(event.target.value || null)}
           />
@@ -721,6 +912,7 @@ function Question({
           {!field.required && <span className="font-normal text-faint"> (optional)</span>}
         </label>
         {problem && <Pill tone="warn">{problem}</Pill>}
+        {from === "invented" && <Pill tone="warn">Made up</Pill>}
       </div>
       {field.hint && <p className="mt-1 text-13 text-soft">{field.hint}</p>}
       <div className="mt-2">{editor()}</div>
@@ -741,12 +933,13 @@ function Question({
           </span>
         )}
       </div>
-      {onRedraft && (
+      {warning && <p className="mt-1 text-13 text-warn">{warning}.</p>}
+      {onRedraft && (isText || isEmpty(value, field.type)) && (
         <form
           className="mt-2 flex flex-wrap items-center gap-2"
           onSubmit={async (event) => {
             event.preventDefault();
-            if (!writing && (await onRedraft(note))) setNote("");
+            await ask(!isText);
           }}
         >
           <Input
@@ -761,10 +954,23 @@ function Question({
             value={note}
             onChange={(event) => setNote(event.target.value)}
           />
-          <Button type="submit" size="sm" disabled={writing}>
-            <RefreshCw className={cx(writing && "animate-spin")} />
-            {writing ? "Writing…" : isEmpty(value) ? "Write it" : "Redraft"}
-          </Button>
+          {isText && (
+            <Button type="submit" size="sm" disabled={writing}>
+              <RefreshCw className={cx(writing && "animate-spin")} />
+              {writing ? "Writing…" : isEmpty(value) ? "Write it" : "Redraft"}
+            </Button>
+          )}
+          {mayInvent && (
+            <Button
+              type={isText ? "button" : "submit"}
+              size="sm"
+              variant="ghost"
+              disabled={writing}
+              onClick={isText ? () => void ask(true) : undefined}
+            >
+              <Sparkles /> {writing && !isText ? "Thinking…" : "Make it up"}
+            </Button>
+          )}
           {draft && draft.value === null && !writing && (
             <p role="status" className="w-full text-13 text-warn">
               Claude needs a few words from you. {draft.why}

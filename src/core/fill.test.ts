@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
+  autoStep,
   basicAnswer,
   buttonKind,
+  canInvent,
   canRedraft,
   fillProblem,
   fitValue,
@@ -10,11 +12,13 @@ import {
   isSecret,
   optionFor,
   plainLabel,
+  queriesFor,
+  rowFor,
   SAYS_CLOSED,
   SAYS_SENT,
   savedAnswer,
 } from "./fill.ts";
-import type { FillField } from "./types.ts";
+import type { FillButton, FillField } from "./types.ts";
 
 const me = {
   name: "Ana Souza Lima",
@@ -37,6 +41,8 @@ const field = (patch: Partial<FillField>): FillField => ({
   from: null,
   basis: "",
   personal: false,
+  search: false,
+  warning: null,
   filled: null,
   problem: null,
   ...patch,
@@ -174,4 +180,112 @@ test("only a text to write can be written again", () => {
     expect([label, field("text", label)]).toEqual([label, false]);
   expect(field("choice", "Why?")).toBe(false);
   expect(field("long", "Tell us about a disability", true)).toBe(false);
+});
+
+test("finds the row a page means while you type", () => {
+  const places = [
+    "Recife Antigo, Recife, PE, Brazil",
+    "Recife, PE, Brazil",
+    "Brazil, Indiana, USA",
+  ];
+  expect(rowFor(places, "Recife, Brazil")).toBe("Recife, PE, Brazil");
+  // One word fits several, and nothing says which.
+  expect(rowFor(places, "Recife")).toBeNull();
+  expect(rowFor(["UTC-03:00 Recife", "UTC+00:00 Lisbon"], "lisbon")).toBe("UTC+00:00 Lisbon");
+  expect(rowFor(["São Paulo, Brazil", "Santos, Brazil"], "Sao Paulo")).toBe("São Paulo, Brazil");
+  expect(rowFor(["Springfield, IL, USA", "Springfield, MA, USA"], "Springfield, USA")).toBeNull();
+  expect(rowFor(["Recife, PE, BRA", "Recife, Jussara, Bahia, BRA"], "Recife, Brazil")).toBe(
+    "Recife, PE, BRA",
+  );
+  expect(rowFor(["Recife, PE, BRA"], "Recife, Portugal")).toBeNull();
+  expect(rowFor(["Ohio State University"], "Oxford University")).toBeNull();
+  expect(queriesFor("Recife, Brazil")).toEqual(["Recife, Brazil", "Recife"]);
+  expect(queriesFor("Go")).toEqual(["Go"]);
+});
+
+test("a list to search takes an answer it does not show yet", () => {
+  const list = { type: "choice" as const, options: ["Argentina", "Brazil"] };
+  expect(fitValue(list, ["Chile"])).toBeNull();
+  expect(fitValue({ ...list, search: true }, ["Chile"])).toBe("Chile");
+});
+
+test("never makes up what has to be true", () => {
+  const may = (label: string, type: FillField["type"] = "text", personal = false) =>
+    canInvent({ label, type, personal });
+  for (const label of [
+    "Tell us about a conflict",
+    "What did you like in your last role?",
+    "Notice period",
+    "How did you hear about us?",
+  ])
+    expect([label, may(label)]).toEqual([label, true]);
+  for (const label of [
+    "Are you authorized to work in the US?",
+    "Will you require sponsorship?",
+    "Have you ever been convicted of a crime?",
+    "Highest degree",
+    "Certifications and certificates",
+    "Are you a Singapore permanent resident?",
+    "Have you previously worked at Acme?",
+    "How many years of Python do you have?",
+    "Years of experience with Go",
+    "Current company",
+  ])
+    expect([label, may(label)]).toEqual([label, false]);
+  expect(may("Gender", "choice", true)).toBe(false);
+  expect(may("Resume", "file")).toBe(false);
+});
+
+describe("auto apply", () => {
+  const button = (label: string, kind: FillButton["kind"], times = 1): FillButton => ({
+    key: label,
+    label,
+    kind,
+    times,
+  });
+  const session = {
+    phase: "next" as const,
+    fields: [field({ value: "x", filled: true })],
+    buttons: [] as FillButton[],
+    says: null,
+    yours: null,
+    error: null,
+    closed: false,
+    pressed: ["Next"],
+  };
+  const fresh = { sent: false, unseen: [] };
+  const step = (patch: object, state = fresh as Parameters<typeof autoStep>[1]) => {
+    const next = autoStep({ ...session, ...patch }, state);
+    return next.does === "press" ? next.button.label : next.does;
+  };
+
+  test("goes on when one button is meant", () => {
+    const google = button("Continue with Google", "next");
+    expect(step({ buttons: [button("Next", "next"), google] })).toBe("Next");
+    expect(step({ buttons: [button("Next", "next"), button("Submit", "submit")] })).toBe("Submit");
+    expect(step({ fields: [], pressed: [], buttons: [button("Apply", "open", 2)] })).toBe("Apply");
+    expect(step({ phase: "answers" })).toBe("fill");
+    expect(step({ says: { good: true, text: "" } }, { ...fresh, sent: true })).toBe("done");
+  });
+
+  test("stops at anything else", () => {
+    const submit = [button("Submit", "submit")];
+    for (const [patch, state] of [
+      [{ closed: true, buttons: submit }],
+      [{ error: "It failed", buttons: submit }],
+      [{ yours: "A captcha", buttons: submit }],
+      [{ says: { good: false, text: "Wrong" }, buttons: submit }],
+      [{ says: { good: true, text: "Thank you" }, buttons: submit }],
+      [{ buttons: submit }, { ...fresh, sent: true }],
+      [{ buttons: [...submit, button("Send", "submit")] }],
+      [{ fields: [field({ problem: "Not kept" })], buttons: submit }],
+      [{ fields: [], pressed: [], buttons: submit }],
+      [{ fields: [], pressed: [], buttons: [button("Apply", "open", 3)] }],
+      [{ phase: "answers", fields: [field({ required: true })] }],
+      [{ phase: "answers", fields: [field({ value: "x", warning: "Says “x”" })] }],
+      [{ phase: "answers" }, { ...fresh, unseen: ["Why?"] }],
+      [{}],
+    ] as [object, Parameters<typeof autoStep>[1]?][])
+      expect([patch, step(patch, state)]).toEqual([patch, "stop"]);
+  });
 });

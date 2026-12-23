@@ -1,27 +1,40 @@
 import { join } from "node:path";
 import type { BrowserContext, Frame, Page } from "playwright";
 import {
+  autoStep,
   basicAnswer,
   buttonKind,
+  canInvent,
   canRedraft,
   fillProblem,
   fitValue,
+  isAbout,
   isEmpty,
   isPersonal,
   isSecret,
   optionFor,
   plainLabel,
+  queriesFor,
+  rowFor,
   SAYS_CLOSED,
   SAYS_SENT,
   savedAnswer,
 } from "../core/fill.ts";
 import { questionKey } from "../core/form.ts";
-import type { FillField, FillSession, FillValue, Job, Settings } from "../core/types.ts";
+import type {
+  ActivityItem,
+  FillField,
+  FillSession,
+  FillValue,
+  Job,
+  Settings,
+} from "../core/types.ts";
 import { emailsToApply, type ApplyPage } from "./apply-page.ts";
 import { CV_DIR, cvText } from "./cv.ts";
-import { readForm, type RawField, type RawForm } from "./form-page.ts";
+import { readForm, readRows, type RawField, type RawForm } from "./form-page.ts";
 import type { Llm } from "./llm.ts";
-import { fillPrompt, fillSchema } from "./prompts.ts";
+import { scanText } from "./privacy.ts";
+import { fillPrompt, fillSchema, type FillAnswer } from "./prompts.ts";
 import type { Store } from "./store.ts";
 import { fitText, MOST_ANSWERS, TaskError, type Tasks } from "./tasks.ts";
 
@@ -35,7 +48,7 @@ import { fitText, MOST_ANSWERS, TaskError, type Tasks } from "./tasks.ts";
 export interface FillerDeps {
   store: Store;
   llm: Llm;
-  tasks: Pick<Tasks, "setJobStatus" | "jobByEmail" | "draftApplication">;
+  tasks: Pick<Tasks, "setJobStatus" | "jobByEmail" | "draftApplication" | "recentWork">;
   /** Opens the window the form is filled in. */
   open: () => Promise<BrowserContext>;
   cvFolder?: string;
@@ -49,6 +62,7 @@ interface Press {
   frame: Frame;
   ref: string;
   sends: boolean;
+  times: number;
 }
 interface View {
   spots: Spot[];
@@ -80,6 +94,26 @@ const EMPTY: View = {
 };
 /** Answers this short are facts about you. A longer one was written for one company. */
 const WORTH_KEEPING = 300;
+
+/** Boxes that look a place up as you type, whether or not they say so. */
+const PLACE = /\b(location|city|town|address|cidade|localiza[cç][aã]o|endere[cç]o)\b/i;
+/** Others that often do, and take what you typed as well. */
+const LOOKS_UP =
+  /\b(school|university|college|institution|company|employer|country|state|region|skills?|universidade|faculdade|empresa|pa[ií]s|estado)\b/i;
+/** A box that opens with this many options or more may hold others it does not show yet. */
+const MAY_HOLD_MORE = 10;
+/** Asks for a code it sent you. */
+const CODE =
+  /\b(enter|type|check|sent|digite|enviamos)\b[^.\n]{0,80}\b(code|otp|c[oó]digo)\b|\bverification code\b|\b\d-digit code\b/i;
+const OTHER_ACCOUNT =
+  /\b(with|using|via|com|con) (google|linkedin|github|apple|facebook|microsoft)\b/i;
+
+/** The page's list has nothing that is surely what was meant. */
+class NotListed extends TaskError {
+  constructor(readonly offered: string[]) {
+    super(offered.length ? "Pick the one you mean" : "Not in its list. Pick it in the window");
+  }
+}
 
 const errorText = (error: unknown) =>
   (error instanceof Error ? error.message : String(error)).split("\n")[0] ?? "";
@@ -130,23 +164,31 @@ const hasForm = (view: View) =>
   view.spots.length > 2 ||
   view.presses.some(({ label }) => buttonKind(label, false, false) === "open");
 
+/** What Claude wrote when asked about one question. */
+interface Draft {
+  why: string;
+  warning: string | null;
+  from: "redraft" | "invented";
+}
+
 /** The fields with what you changed in them. */
 const withYours = (
   fields: FillField[],
   values: Record<string, FillValue>,
-  drafted: Map<string, string>,
+  drafted: Map<string, Draft>,
 ) =>
   fields.map((field): FillField => {
     const given = values[field.key];
     if (given === undefined) return field;
     const value = isEmpty(given, field.type) && field.type !== "check" ? null : given;
     if (JSON.stringify(value) === JSON.stringify(field.value)) return field;
-    const why = typeof value === "string" ? drafted.get(value) : undefined;
+    const draft = value === null ? undefined : drafted.get(JSON.stringify(value));
     return {
       ...field,
       value,
-      from: value === null ? null : why === undefined ? "you" : "redraft",
-      basis: why ?? "",
+      from: value === null ? null : (draft?.from ?? "you"),
+      basis: draft?.why ?? "",
+      warning: draft?.warning ?? null,
       problem: fillProblem(field, value),
     };
   });
@@ -156,7 +198,15 @@ export class Filler {
   picture: Uint8Array<ArrayBuffer> | null = null;
   private window: Window | null = null;
   /** What Claude wrote when asked again, with why. Approved as it is, it is not your own words. */
-  private readonly drafted = new Map<string, string>();
+  private readonly drafted = new Map<string, Draft>();
+  /** What you worked on lately, as the posts use it. Read while the page opens. */
+  private history: Promise<ActivityItem[]> = Promise.resolve([]);
+  /** Made-up answers that were on your screen when you approved the form. */
+  private readonly seen = new Set<string>();
+  /** A button that sends was pressed. */
+  private sent = false;
+  /** Something is being typed into a list to see what it offers. */
+  private finding: Promise<unknown> = Promise.resolve();
   /** The posting: the longest text seen on the way to the form. */
   private about = "";
   private busy: Promise<void> = Promise.resolve();
@@ -174,7 +224,8 @@ export class Filler {
     const before = this.state;
     if (!before) return;
     this.update({ phase: "working", doing, error: null });
-    this.busy = job().catch((error: unknown) => {
+    // A list being looked up is let finish first.
+    this.busy = this.finding.then(job).catch((error: unknown) => {
       const { state } = this;
       if (state?.id !== before.id) return;
       this.update({
@@ -185,6 +236,75 @@ export class Filler {
         error: state.closed ? state.error : errorText(error),
       });
     });
+    void this.busy.then(() => this.goOn(before.id));
+  }
+
+  // ———————————————————————————————————————— auto apply
+
+  /** The next step on its own, or a stop with the reason. Nothing happens unless it is on. */
+  private async goOn(id: string) {
+    const { state } = this;
+    if (!state?.auto || state.id !== id || state.phase === "working") return;
+    const unseen = state.fields
+      .filter((field) => field.from === "invented" && !this.seen.has(JSON.stringify(field.value)))
+      .map((field) => field.label);
+    const next = autoStep(state, { sent: this.sent, unseen });
+    try {
+      if (next.does === "stop") this.update({ auto: false, paused: next.why });
+      else if (next.does === "fill") await this.fill(state.step, {}, false);
+      else if (next.does === "press")
+        this.press(state.step, next.button.key, next.button.label, false);
+      else {
+        await this.markApplied();
+        this.update({ auto: false, applied: true });
+      }
+    } catch (error) {
+      if (this.state?.id === id) this.update({ auto: false, paused: errorText(error) });
+    }
+  }
+
+  /**
+   * Turns auto apply on or off. Turned on over the answers, it takes them as you see them, and
+   * where it had stopped it looks at the page again first, since you may have gone on by hand.
+   */
+  async setAuto(step: number, on: boolean, values: Record<string, FillValue> = {}) {
+    if (!on) {
+      if (!this.state) throw new TaskError("No form is open");
+      this.update({ auto: false, paused: null });
+      return;
+    }
+    if (this.state?.phase === "working") {
+      this.update({ auto: true, paused: null });
+      return;
+    }
+    const state = this.at(step);
+    if (state.phase === "answers") {
+      const open = withYours(state.fields, values, this.drafted).find(
+        (field) => fillProblem(field, field.value) !== null,
+      );
+      if (open) throw new TaskError(`${open.label}: ${fillProblem(open, open.value)}`);
+      this.update({ auto: true, paused: null });
+      await this.fill(step, values).catch((error: unknown) => {
+        this.update({ auto: false });
+        throw error;
+      });
+      return;
+    }
+    const again = state.paused !== null || state.error !== null;
+    this.update({ auto: true, paused: null });
+    if (again) this.reread(step);
+    else await this.goOn(state.id);
+  }
+
+  /** Whether Claude may make answers up. Turned on, it fills in what it left open. */
+  setInvent(on: boolean, values: Record<string, FillValue> = {}) {
+    const { state } = this;
+    if (!state) throw new TaskError("No form is open");
+    this.update({ invent: on });
+    if (!on || state.closed || state.phase !== "answers") return;
+    const fields = withYours(state.fields, values, this.drafted);
+    if (fields.some((field) => isEmpty(field.value, field.type) && canInvent(field)))
+      this.work("Making up what is missing", () => this.look(fields));
   }
 
   // ———————————————————————————————————————— opening and closing
@@ -203,6 +323,9 @@ export class Filler {
     const id = crypto.randomUUID();
     this.about = "";
     this.drafted.clear();
+    this.seen.clear();
+    this.sent = false;
+    const { fill } = await this.deps.store.settings();
     this.state = {
       id,
       step: 0,
@@ -222,6 +345,9 @@ export class Filler {
       picture: 0,
       email: null,
       byEmail: false,
+      ...fill,
+      paused: null,
+      applied: false,
     };
     return id;
   }
@@ -277,6 +403,7 @@ export class Filler {
       phase: "working",
       doing: "Writing the email",
       byEmail: true,
+      auto: false,
       closed: true,
       fields: [],
       buttons: [],
@@ -298,6 +425,7 @@ export class Filler {
     const job = jobId ? (await this.deps.store.job(jobId))?.job : undefined;
     if (jobId && !job) throw new TaskError("That job no longer exists");
     const id = await this.begin(url, job);
+    if (this.deps.llm.mode !== "none") this.history = this.deps.tasks.recentWork().catch(() => []);
     this.work("Opening the page", async () => {
       const context = await this.deps.open();
       if (this.state?.id !== id) {
@@ -314,7 +442,13 @@ export class Filler {
         end(new TaskError("The window was closed"));
         if (this.window !== mine) return;
         this.window = null;
-        this.update({ phase: "next", closed: true, buttons: [], error: "The window was closed" });
+        this.update({
+          phase: "next",
+          closed: true,
+          auto: false,
+          buttons: [],
+          error: "The window was closed",
+        });
       };
       context.on("close", gone);
       // "Apply" often opens the form in a tab of its own.
@@ -351,6 +485,11 @@ export class Filler {
 
   /** You saw it go out: the job counts as applied, so replies to it are followed. */
   async finish() {
+    await this.markApplied();
+    await this.close();
+  }
+
+  private async markApplied() {
     const { state } = this;
     if (!state) throw new TaskError("No form is open");
     const { store, tasks } = this.deps;
@@ -381,7 +520,6 @@ export class Filler {
       };
       await store.saveJob(job, this.about.slice(0, 20_000));
     }
-    await this.close();
   }
 
   // ———————————————————————————————————————— reading
@@ -419,16 +557,28 @@ export class Filler {
       if (!part?.form) continue;
       const { frame, raw } = part.form;
       view.spots.push(...raw.fields.map((field) => ({ ...field, key: field.ref, frame })));
-      view.presses.push(
-        ...raw.buttons.map(({ ref, label, sends }) => ({ key: ref, ref, label, sends, frame })),
-      );
+      view.presses.push(...raw.buttons.map((button) => ({ ...button, key: button.ref, frame })));
       view.text = `${view.text}\n${raw.text}`.trim();
       view.alerts.push(...raw.alerts);
       view.whole.text = `${view.whole.text}\n${raw.whole.text}`.trim();
       view.whole.mail.push(...raw.whole.mail);
       view.lang ||= raw.lang;
     }
+    if (view.captcha) view.captcha = !(await this.solved(page));
     return view;
+  }
+
+  /** A captcha stays on the page once solved, and leaves its answer in the form. */
+  private solved(page: Page): Promise<boolean> {
+    return page
+      .evaluate(() =>
+        [
+          ...document.querySelectorAll<HTMLInputElement>(
+            '[name="g-recaptcha-response"],[name="h-captcha-response"],[name="cf-turnstile-response"]',
+          ),
+        ].some((item) => item.value.length > 20),
+      )
+      .catch(() => false);
   }
 
   /** Reads until the page stops changing, since most forms are drawn after the page has loaded. */
@@ -471,22 +621,97 @@ export class Filler {
       .slice(0, 12)) {
       const list = spot.frame.locator(`[data-herald="${spot.ref}"]`);
       try {
+        await this.rows(spot, true);
         await list.click({ timeout: 2500 });
         await Bun.sleep(350);
-        spot.options = (await this.shownOptions(spot.frame)).slice(0, 300);
-        await list.evaluate((item) => (item as HTMLElement).blur());
-        await Bun.sleep(120);
-        // Not Escape first: it would also close a form that is itself a window over the page.
-        if ((await this.shownOptions(spot.frame)).length) await list.press("Escape");
+        spot.options = await this.rows(spot);
+        await this.leaveList(spot);
       } catch {
         // Left as a list to type in.
       }
     }
   }
 
-  private async shownOptions(frame: Frame): Promise<string[]> {
-    const texts = await frame.locator('[role="option"]:visible').allInnerTexts();
-    return texts.map((text) => text.replace(/\s+/g, " ").trim()).filter(Boolean);
+  /** Closes a list. While one is open, some pages hide the rest of the form from readers. */
+  private async leaveList(spot: Spot) {
+    const list = spot.frame.locator(`[data-herald="${spot.ref}"]`);
+    const blur = () => list.evaluate((item) => (item as HTMLElement).blur(), null, { timeout: 2500 }); // prettier-ignore
+    await blur();
+    await Bun.sleep(120);
+    // Not Escape first: it would also close a form that is itself a window over the page.
+    const open = (await list.getAttribute("aria-expanded", { timeout: 2500 })) === "true";
+    if (!open && !(await this.rows(spot)).length) return;
+    await list.press("Escape", { timeout: 2500 });
+    await blur();
+  }
+
+  /** What a list offers now. With `mark`, only notes what is on the page before it is touched. */
+  private rows({ frame, ref }: Spot, mark = false): Promise<string[]> {
+    return frame.evaluate(readRows, { ref, mark });
+  }
+
+  /** Types in a list and waits for what it offers, which often comes from a server. */
+  private async offered(spot: Spot, text: string, fits: (rows: string[]) => boolean, most = 12) {
+    const item = spot.frame.locator(`[data-herald="${spot.ref}"]`);
+    await item.fill("", { timeout: 5000 });
+    await item.pressSequentially(text, { delay: 25 });
+    let rows: string[] = [];
+    let calm = 0;
+    for (let wait = 0; wait < most; wait += 1) {
+      await Bun.sleep(300);
+      const now = await this.rows(spot);
+      calm = now.length && JSON.stringify(now) === JSON.stringify(rows) ? calm + 1 : 0;
+      rows = now;
+      // What was there before the last letter goes away a moment later.
+      if ((rows.length && fits(rows) && calm >= 1) || calm >= 5) break;
+    }
+    return rows;
+  }
+
+  /** Presses the row meant by a text, trying shorter searches when the whole finds nothing. */
+  private async choose(spot: Spot, text: string, most = 12): Promise<string> {
+    let offered: string[] = [];
+    for (const [index, query] of queriesFor(text).entries()) {
+      const rows = await this.offered(spot, query, (some) => rowFor(some, text) !== null, most);
+      // One answer to the whole text is the answer, however the page writes it.
+      const row =
+        rowFor(rows, text) ??
+        (index === 0 && rows.length === 1 && isAbout(rows[0] ?? "", text) ? rows[0] : null);
+      if (row) return this.pressRow(spot, rows, row);
+      if (rows.length) offered = rows;
+    }
+    throw new NotListed(offered.slice(0, 30));
+  }
+
+  private async pressRow({ frame }: Spot, rows: string[], row: string) {
+    await frame.locator(`[data-herald-row="${rows.indexOf(row)}"]`).click({ timeout: 3000 });
+    return row;
+  }
+
+  /** What the page's own list offers for a text, for you to choose from. Leaves the box empty. */
+  async find(step: number, key: string, text: string): Promise<string[]> {
+    const state = this.at(step);
+    const field = state.fields.find((item) => item.key === key);
+    if (state.phase !== "answers" || !field?.search)
+      throw new TaskError("The form changed. Look at it again");
+    const look = async () => {
+      const view = await this.view();
+      this.mustWindow().view = view;
+      const spot = match(state.fields, view).places[state.fields.indexOf(field)];
+      if (!spot) throw new TaskError("The form changed. Read the page again");
+      const item = spot.frame.locator(`[data-herald="${spot.ref}"]`);
+      await this.rows(spot, true);
+      await item.click({ timeout: 5000 });
+      try {
+        return (await this.offered(spot, text.trim(), () => false)).slice(0, 50);
+      } finally {
+        await item.fill("").catch(() => {});
+        await this.leaveList(spot).catch(() => {});
+      }
+    };
+    const found = this.finding.catch(() => {}).then(look);
+    this.finding = found.catch(() => {});
+    return found;
   }
 
   private notes(view: View): Pick<FillSession, "says" | "yours"> {
@@ -506,8 +731,27 @@ export class Filler {
         ? "This page has a captcha. Solve it in the window before you go on."
         : view.spots.some((spot) => spot.type === "password")
           ? "This page asks for a password. Sign in or create the account in the window, then read the page again."
-          : null,
+          : this.asksForCode(view)
+            ? "This page sent you a code. Type it in the window and go on there, then read the page again."
+            : this.asksToSignIn(view)
+              ? "This site wants you to sign in first. Do it in the window, then read the page again. It stays signed in for the next form."
+              : null,
     };
+  }
+
+  /** One box for the code, or one for each digit, and nothing else to fill in. */
+  private asksForCode({ spots, text }: View) {
+    return (
+      spots.length > 0 &&
+      spots.every((spot) => spot.how === "type" && ["text", "number", "tel"].includes(spot.type)) &&
+      (spots.length === 1 || spots.every((spot) => spot.limit === 1)) &&
+      CODE.test(`${spots[0]?.label} ${text}`)
+    );
+  }
+
+  /** Only other sites' accounts to go on with, and no form or address to type in. */
+  private asksToSignIn({ spots, presses }: View) {
+    return !spots.length && presses.some(({ label }) => OTHER_ACCOUNT.test(label));
   }
 
   private buttons(view: View): FillSession["buttons"] {
@@ -519,9 +763,10 @@ export class Filler {
     const plain = view.presses.map(({ label }) => buttonKind(label, false, false));
     const named = plain.includes("submit");
     return view.presses
-      .map(({ key, label, sends }, index) => ({
+      .map(({ key, label, sends, times }, index) => ({
         key,
         label,
+        times,
         kind: named && plain[index] === "open" && !sends ? "other" : (kinds[index] ?? "other"),
       }))
       .sort((a, b) => order[a.kind] - order[b.kind])
@@ -545,11 +790,15 @@ export class Filler {
       const old = at < 0 ? undefined : left.splice(at, 1)[0];
       const field = this.answer(spot, labels, settings, view.lang);
       const kept = old && !isEmpty(old.value, old.type) ? old : null;
-      return kept ? { ...field, value: kept.value, from: kept.from, basis: kept.basis } : field;
+      return kept
+        ? { ...field, value: kept.value, from: kept.from, basis: kept.basis, warning: kept.warning }
+        : field;
     });
     const open = fields.filter((field) => field.value === null && !field.personal && field.type !== "file"); // prettier-ignore
     if (open.length && this.deps.llm.mode !== "none") {
-      this.update({ doing: `Answering ${open.length} questions from your CV` });
+      this.update({
+        doing: `Answering ${open.length} questions from your ${open.some(canRedraft) ? "CV and your work" : "CV"}`,
+      });
       await this.askClaude(open, fields, settings).catch((error: unknown) =>
         this.update({ error: `Claude could not answer: ${errorText(error)}` }),
       );
@@ -574,11 +823,13 @@ export class Filler {
       type: spot.type,
       required: spot.required,
       options: spot.options,
+      search: spot.typed && (!spot.options.length || spot.options.length >= MAY_HOLD_MORE),
       limit: spot.limit,
       value: null,
       from: null,
       basis: "",
       personal: isPersonal(spot),
+      warning: null,
       filled: null,
       problem: null,
     };
@@ -605,7 +856,11 @@ export class Filler {
   }
 
   /** Has Claude answer the questions given, or write one of them again. */
-  private async ask(open: FillField[], settings: Settings, again?: { now: string; note: string }) {
+  private async ask(
+    open: FillField[],
+    settings: Settings,
+    { invent, again }: { invent: boolean; again?: { now: string; note: string } },
+  ) {
     const { store, llm } = this.deps;
     const state = this.state as FillSession;
     const { over } = this.mustWindow();
@@ -613,6 +868,8 @@ export class Filler {
     const cvs = (
       await Promise.all(settings.cvs.map(async (cv) => ({ lang: cv.lang, text: await cvText(cv) })))
     ).filter((cv) => cv.text);
+    // Only a text can tell what you worked on. Facts come from the CV.
+    const history = open.some(canRedraft) ? await Promise.race([this.history, over]) : [];
     const asked = llm.ask({
       ...fillPrompt(
         settings,
@@ -620,7 +877,7 @@ export class Filler {
         { title: state.title, company: state.company },
         [found?.description, this.about].filter(Boolean).join("\n\n").slice(0, 9000),
         open,
-        again,
+        { history, invent, again },
       ),
       schema: fillSchema,
       model: settings.llm.model,
@@ -634,46 +891,73 @@ export class Filler {
    * Writes one answer again, or for the first time, with what you say about it. It comes back to
    * you and is not on the page: like any other answer, it is typed in once you approve.
    */
-  async redraft(step: number, key: string, now: string, note: string) {
+  async redraft(step: number, key: string, now: string, note: string, invent = false) {
     const state = this.at(step);
     const field = state.fields.find((item) => item.key === key);
     if (state.phase !== "answers" || !field)
       throw new TaskError("The form changed. Look at it again");
-    if (!canRedraft(field)) throw new TaskError("This one is yours to answer");
+    if (!(invent ? canInvent(field) : canRedraft(field)))
+      throw new TaskError("This one is yours to answer");
     if (this.deps.llm.mode === "none") throw new TaskError("Connect Claude first");
     const settings = await this.deps.store.settings();
-    const { answers } = await this.ask([field], settings, { now: now.trim(), note: note.trim() });
+    const { answers } = await this.ask([field], settings, {
+      invent,
+      again: { now: now.trim(), note: note.trim() },
+    });
     const answer = answers.find((item) => item.number === 1);
     const why = fitText(answer?.why.trim() ?? "", 300);
-    const text = answer?.known && answer.source.trim() ? (answer.values[0]?.trim() ?? "") : "";
-    const value = fitValue(field, [field.limit ? fitText(text, field.limit) : text]);
-    if (typeof value !== "string") return { value: null, why };
-    this.drafted.set(value, why);
-    return { value, why };
+    const read = answer && this.valueOf(answer, field, invent);
+    if (!read) return { value: null, why, warning: null, invented: false };
+    const warning = await this.givesAway(field, read.value, settings);
+    const from = read.invented ? "invented" : "redraft";
+    this.drafted.set(JSON.stringify(read.value), { why, warning, from });
+    return { value: read.value, why, warning, invented: read.invented };
+  }
+
+  /** What an answer comes to in its field. Null when Claude left it to you, or had to. */
+  private valueOf(answer: FillAnswer, field: FillField, invent: boolean) {
+    if (answer.invented ? !invent || !canInvent(field) : !answer.known || !answer.source.trim())
+      return null;
+    const value = fitValue(
+      field,
+      answer.values.map((text) => (field.limit ? fitText(text.trim(), field.limit) : text.trim())),
+    );
+    return value === null ? null : { value, invented: Boolean(answer.invented) };
+  }
+
+  /** What a written answer says that is on your private list and not in your CV, in a sentence. */
+  private async givesAway(field: FillField, value: FillValue, settings: Settings) {
+    if (typeof value !== "string" || !canRedraft(field)) return null;
+    const cvs = (await Promise.all(settings.cvs.map(cvText))).join("\n").toLowerCase();
+    const flags = scanText(value, settings.privacy.blockedTerms).filter(
+      ({ kind, match }) =>
+        ["term", "secret", "link", "address"].includes(kind) && !cvs.includes(match.toLowerCase()),
+    );
+    return flags.length
+      ? `Says ${flags.map(({ match }) => `“${match}”`).join(", ")}, which you keep private`
+      : null;
   }
 
   private async askClaude(open: FillField[], all: FillField[], settings: Settings) {
     const { state } = this;
     if (!state) return;
-    const result = await this.ask(open, settings);
+    const { invent } = state;
+    const result = await this.ask(open, settings, { invent });
     if (this.state?.id !== state.id) return;
     this.update({
       title: state.title || result.role.slice(0, 160),
       company: state.company || result.company.slice(0, 120),
     });
-    for (const { number, known, source, values, why } of result.answers) {
-      const field = open[number - 1];
+    for (const answer of result.answers) {
+      const field = open[answer.number - 1];
       const target = field && all.find((other) => other.key === field.key);
       if (!target) continue;
-      target.basis = fitText(why.trim(), 300);
-      if (!known || !source.trim()) continue;
-      const value = fitValue(
-        target,
-        values.map((text) => (target.limit ? fitText(text.trim(), target.limit) : text.trim())),
-      );
-      if (value === null) continue;
-      target.value = value;
-      target.from = /answered before/i.test(source) ? "saved" : "cv";
+      target.basis = fitText(answer.why.trim(), 300);
+      const read = this.valueOf(answer, target, invent);
+      if (!read) continue;
+      target.value = read.value;
+      target.from = read.invented ? "invented" : /answered before/i.test(answer.source) ? "saved" : "cv"; // prettier-ignore
+      target.warning = await this.givesAway(target, read.value, settings);
     }
   }
 
@@ -700,7 +984,7 @@ export class Filler {
   }
 
   /** Types in the answers you approved. Nothing is pressed. */
-  async fill(step: number, values: Record<string, FillValue>) {
+  async fill(step: number, values: Record<string, FillValue>, byYou = true) {
     const state = this.at(step);
     if (state.phase !== "answers") throw new TaskError("There is nothing to fill in here");
     const settings = await this.deps.store.settings();
@@ -721,7 +1005,10 @@ export class Filler {
     )
       throw new TaskError("That CV is no longer in Settings");
     await this.remember(fields, settings);
-    this.update({ fields });
+    if (byYou)
+      for (const field of fields)
+        if (field.from === "invented") this.seen.add(JSON.stringify(field.value));
+    this.update({ fields, paused: null });
     this.work("Filling in your answers", () => this.type(fields, settings));
   }
 
@@ -755,6 +1042,7 @@ export class Filler {
       return;
     }
     const failed = new Map<string, string>();
+    const offers = new Map<string, string[]>();
     // Files first: some sites read the CV and write over what was typed before it.
     const order = fields.flatMap((field, index) => {
       const spot = spots[index];
@@ -773,16 +1061,25 @@ export class Filler {
       if (JSON.stringify(wanted) === JSON.stringify(spot.value)) continue;
       if (!wanted.length && !spot.value.length) continue;
       this.update({ doing: `Filling in ${field.label.slice(0, 60)}` });
-      await this.put(spot, field, settings).catch((error: unknown) =>
+      try {
+        // The page's own words for it, which is what it will show from now on.
+        const row = await this.put(spot, field, settings);
+        if (row) {
+          if (this.seen.has(JSON.stringify(field.value))) this.seen.add(JSON.stringify(row));
+          field.value = row;
+        }
+      } catch (error) {
+        if (error instanceof NotListed && error.offered.length)
+          offers.set(field.key, error.offered);
         failed.set(
           field.key,
           error instanceof TaskError ? error.message : "Could not be filled in",
-        ),
-      );
+        );
+      }
       done += 1;
     }
     if (done) await Bun.sleep(500);
-    await this.check(fields, failed, window);
+    await this.check(fields, failed, window, offers);
   }
 
   /** The fields as they are on the page now, or null when they are not the ones you saw. */
@@ -806,7 +1103,8 @@ export class Filler {
     return Boolean(file && text.includes(file));
   }
 
-  private async put(spot: Spot, field: FillField, settings: Settings) {
+  /** Puts one answer on the page. Says which option was pressed when the page named it its way. */
+  private async put(spot: Spot, field: FillField, settings: Settings): Promise<string | void> {
     const { frame, ref } = spot;
     const item = frame.locator(`[data-herald="${ref}"]`);
     const wanted = asList(field.value);
@@ -824,32 +1122,23 @@ export class Filler {
         );
         return;
       case "type":
-        await item.fill(text, { timeout: 5000 });
-        await item.blur().catch(() => {});
-        return;
+        return this.typeIn(spot, field, text);
       case "search": {
         if (!text) return;
+        await this.rows(spot, true);
         await item.click({ timeout: 5000 });
-        const typed = await item.evaluate((it) => it instanceof HTMLInputElement && !it.readOnly);
-        const pick = async () => {
-          const options = await this.shownOptions(frame);
-          const option = optionFor(options, text) ?? (options.length === 1 && !field.options.length ? options[0] : null); // prettier-ignore
-          if (!option) return false;
-          await frame.locator('[role="option"]:visible').nth(options.indexOf(option)).click({ timeout: 3000 }); // prettier-ignore
-          return true;
-        };
         await Bun.sleep(300);
-        if (await pick()) return;
-        if (typed) {
-          await item.pressSequentially(text, { delay: 25 });
-          for (let wait = 0; wait < 8; wait += 1) {
-            await Bun.sleep(400);
-            if (await pick()) return;
-          }
-          await item.fill("").catch(() => {});
+        const rows = await this.rows(spot);
+        const row = optionFor(rows, text) ?? (spot.typed ? null : rowFor(rows, text));
+        try {
+          if (row) return await this.pressRow(spot, rows, row);
+          if (!spot.typed) throw new NotListed(rows.slice(0, 30));
+          return await this.choose(spot, text);
+        } catch (error) {
+          if (spot.typed) await item.fill("").catch(() => {});
+          await this.leaveList(spot).catch(() => {});
+          throw error;
         }
-        await item.blur().catch(() => {});
-        throw new TaskError("Not in its list. Pick it in the window");
       }
       case "click": {
         const click = (target: ReturnType<Frame["locator"]>) =>
@@ -867,6 +1156,45 @@ export class Filler {
     }
   }
 
+  /**
+   * Types a text in. Some boxes that look plain then offer a list and keep only what is picked
+   * from it, so what turns up is looked at before going on.
+   */
+  private async typeIn(spot: Spot, field: FillField, text: string): Promise<string | void> {
+    const item = spot.frame.locator(`[data-herald="${spot.ref}"]`);
+    const place = PLACE.test(field.label);
+    const plain = field.type !== "text" || !text || text.length > 120 || /\n/.test(text);
+    try {
+      if (plain) return await item.fill(text, { timeout: 5000 });
+      await this.rows(spot, true);
+      if (place) {
+        await item.click({ timeout: 5000 });
+        try {
+          return await this.choose(spot, text, 6);
+        } catch (error) {
+          // A list of places wants one of its own. Nothing offered at all is a plain box after all.
+          await this.leaveList(spot).catch(() => {});
+          if (!(error instanceof NotListed) || error.offered.length) throw error;
+          return await item.fill(text, { timeout: 5000 });
+        }
+      }
+      if (LOOKS_UP.test(field.label)) {
+        await item.click({ timeout: 5000 });
+        const rows = await this.offered(spot, text, (some) => rowFor(some, text) !== null, 4);
+        const row = rowFor(rows, text);
+        if (row) return await this.pressRow(spot, rows, row);
+        return await item.fill(text, { timeout: 5000 });
+      }
+      await item.fill(text, { timeout: 5000 });
+      await Bun.sleep(120);
+      const rows = await this.rows(spot);
+      const row = rowFor(rows, text);
+      if (row) return await this.pressRow(spot, rows, row);
+    } finally {
+      await item.blur().catch(() => {});
+    }
+  }
+
   private holds(field: FillField, spot: Spot | undefined, settings: Settings, text: string) {
     if (this.attached(field, text, settings)) return true;
     if (!spot) return false;
@@ -880,9 +1208,12 @@ export class Filler {
     if (field.type === "many")
       return now.length === wanted.length && wanted.every((option) => now.includes(option));
     const plain = (value = "") => questionKey(value);
-    const within = (part: string, whole: string) => ` ${whole} `.includes(` ${part} `);
+    const within = (part: string, whole: string) => {
+      const all = whole.split(" ");
+      return part.split(" ").every((word) => all.includes(word));
+    };
     // A list may show a choice longer or shorter than its option: "+1" for "United States +1".
-    if (spot.how === "search") {
+    if (spot.how === "search" || PLACE.test(field.label)) {
       const [is, was] = [plain(now[0]), plain(wanted[0])];
       return Boolean(is && was) && (within(was, is) || within(is, was));
     }
@@ -890,7 +1221,12 @@ export class Filler {
   }
 
   /** Reads the page back, so what you see here is what the form holds and not what was meant. */
-  private async check(fields: FillField[], failed: Map<string, string>, window: Window) {
+  private async check(
+    fields: FillField[],
+    failed: Map<string, string>,
+    window: Window,
+    offers = new Map<string, string[]>(),
+  ) {
     const settings = await this.deps.store.settings();
     let view = await this.view();
     let { places, left } = match(fields, view);
@@ -911,6 +1247,13 @@ export class Filler {
     const checked = fields.map((field, index) => {
       const spot = places[index];
       const key = spot?.key ?? field.key;
+      const rows = offers.get(field.key);
+      // You choose among what the page offered for it, and it is typed in again.
+      if (spot && rows)
+        return {
+          field: { ...field, key, options: rows, search: true, filled: false, problem: failed.get(field.key) ?? null }, // prettier-ignore
+          there: true,
+        };
       if (!spot && !(field.type === "file" && field.value))
         return { field: { ...field, filled: null }, there: false };
       if (field.type !== "password" && isEmpty(field.value, field.type) && spot?.value.length)
@@ -951,14 +1294,14 @@ export class Filler {
       step: this.state.step + 1,
       fields: checked.filter((item) => item.there).map((item) => item.field),
       buttons: this.buttons(view),
-      phase: "next",
+      phase: offers.size ? "answers" : "next",
       ...this.notes(view),
       ...(gone.length ? { error: `The page no longer asks: ${gone.join(", ")}` } : {}),
     });
   }
 
   /** Presses the one button you chose, if it and the answers are still what you saw. */
-  press(step: number, key: string, label: string) {
+  press(step: number, key: string, label: string, byYou = true) {
     const state = this.at(step);
     const button = state.buttons.find((item) => item.key === key && item.label === label);
     if (!button) throw new TaskError("That button is no longer there");
@@ -986,7 +1329,14 @@ export class Filler {
           );
         }
       }
+      // Stopped while this was on its way: the button is left for you.
+      if (!byYou && !this.state?.auto) {
+        this.update({ phase: "next" });
+        return;
+      }
       const page = window.page;
+      // Noted first: a press that seems to fail may still have gone through.
+      this.sent ||= button.kind === "submit";
       await now.frame
         .locator(`[data-herald="${now.ref}"]`)
         .click({ timeout: 8000, noWaitAfter: true })

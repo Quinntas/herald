@@ -147,7 +147,7 @@ test("what you said about race, health or identity numbers stays out of both for
   const job = { title: "Engineer", company: "Acme" };
   const form = { questions: [], answers: [], experiences: [] };
   const prompts = [
-    fillPrompt(settings, [], job, "", []),
+    fillPrompt(settings, [], job, "", [], { history: [], invent: false }),
     formPrompt(settings, [], job as never, "", form as never, new Set()),
   ];
   for (const { system, prompt } of prompts) {

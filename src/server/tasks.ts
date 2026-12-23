@@ -40,7 +40,7 @@ import {
   sameQuestions,
   TEXT_LIMIT,
 } from "../core/form.ts";
-import { NOTE_MAX, STYLES } from "../core/types.ts";
+import { NOTE_MAX, SOURCE_LABEL, STYLES, TALENT } from "../core/types.ts";
 import { collectActivity } from "./activity.ts";
 import { companyPage } from "./apply-link.ts";
 import { readApplyPage, withPage, type ApplyPage } from "./apply-page.ts";
@@ -122,6 +122,7 @@ import {
   type StriderProfile,
 } from "./strider.ts";
 import { toReading } from "./ssi.ts";
+import { readTalent } from "./talent.ts";
 import { workAtAStartup } from "./waas.ts";
 
 /** Founding roles, startups and small companies hire the most, so Claude reads those first. */
@@ -132,7 +133,7 @@ export function headStart(found: Found, { jobs }: Settings): number {
 }
 
 /** Postings and hiring posts Claude reads per scan. The rest wait for the next one. */
-const MOST_SCORED = { boards: 150, linkedin: 90, yc: 60 };
+const MOST_SCORED = { boards: 150, talent: 80, linkedin: 90, yc: 60 };
 const MOST_POSTS = 75;
 /** Postings to a request, and requests at the same time. */
 const PER_ASK = 12;
@@ -329,6 +330,24 @@ const scanKey = ({ jobs }: Settings) =>
     jobs.startups,
     jobs.small,
   ]);
+
+/** Threads count through their takeaway: the lesson, with the conversation as background. */
+const tellable = (items: ActivityItem[]) =>
+  items
+    .filter((item) =>
+      item.kind === "thread"
+        ? Boolean(item.takeaway)
+        : item.kind !== "commit" || item.title.length > 12,
+    )
+    .map((item) =>
+      item.kind === "thread"
+        ? {
+            ...item,
+            title: item.takeaway ?? item.title,
+            detail: `From an agent conversation, "${item.title}":\n${item.detail}`,
+          }
+        : item,
+    );
 
 const idOf = (found: Found) => `${found.source}:${found.externalId}`;
 
@@ -840,6 +859,20 @@ export class Tasks {
 
   // ———————————————————————————————————————— posts
 
+  /**
+   * The same material for the answers in an application form: the last three months, used in a post
+   * or not. Commits and pull requests are looked up again, unless that takes too long.
+   */
+  async recentWork(): Promise<ActivityItem[]> {
+    const { store } = this.deps;
+    const settings = await store.settings();
+    const fresh = collectActivity(settings, 14)
+      .then(({ items }) => store.saveActivity(items))
+      .catch((error: unknown) => console.error("[herald] recent work:", errorText(error)));
+    await Promise.race([fresh, Bun.sleep(20_000)]);
+    return tellable(await store.activitySince(Date.now() - 90 * DAY));
+  }
+
   private async material(
     settings: Settings,
     report: Report,
@@ -856,22 +889,7 @@ export class Tasks {
       const items = (await this.deps.store.activitySince(Date.now() - days * DAY)).filter(
         (item) => item.usedBy === null || days === settings.sources.lookbackDays,
       );
-      // Threads count through their takeaway: the lesson, with the conversation as background.
-      const useful = items
-        .filter((item) =>
-          item.kind === "thread"
-            ? Boolean(item.takeaway)
-            : item.kind !== "commit" || item.title.length > 12,
-        )
-        .map((item) =>
-          item.kind === "thread"
-            ? {
-                ...item,
-                title: item.takeaway ?? item.title,
-                detail: `From an agent conversation, "${item.title}":\n${item.detail}`,
-              }
-            : item,
-        );
+      const useful = tellable(items);
       if (useful.length >= 3) return { items: useful, days };
     }
     return { items: [], days: settings.sources.lookbackDays };
@@ -1572,6 +1590,8 @@ export class Tasks {
     const wantsPosts = sources["linkedin-posts"] && llm.mode !== "none";
     // LinkedIn takes its whole time and the boards a few seconds, which the bar should show.
     if (boards.length) progress.expect("boards", 1);
+    const networks = TALENT.filter((source) => sources[source]);
+    if (networks.length) progress.expect("talent", 1);
     if (sources.linkedin && onLinkedin) progress.expect("listings", 5);
     const wantsYc =
       sources.yc &&
@@ -1610,6 +1630,30 @@ export class Tasks {
         ),
       );
       await this.matchJobs(scan, take(batches.flat()), "boards");
+    };
+    const readNetworks = async () => {
+      if (!networks.length) return;
+      let done = 0;
+      const batches = await Promise.all(
+        networks.map((source) =>
+          kept(checkpoint, `talent-${source}`, () =>
+            readTalent(source, settings, scan.known, maxAgeDays),
+          )
+            .catch((error: unknown) => {
+              errors.push(`${SOURCE_LABEL[source]}: ${errorText(error)}`);
+              return [] as Found[];
+            })
+            .finally(() => {
+              done += 1;
+              progress.read(
+                "talent",
+                done / networks.length,
+                `Reading talent networks, ${done} of ${networks.length} done`,
+              );
+            }),
+        ),
+      );
+      await this.matchJobs(scan, take(batches.flat()), "talent");
     };
     // Since when LinkedIn has to be read: all of it the first time, then what is new.
     const covered = await kept(checkpoint, "covered", async () =>
@@ -1672,7 +1716,7 @@ export class Tasks {
       ]);
     };
     try {
-      await Promise.all([readBoards(), readYc(), readLinkedin()]);
+      await Promise.all([readBoards(), readNetworks(), readYc(), readLinkedin()]);
     } finally {
       progress.stop();
     }
@@ -1724,7 +1768,7 @@ export class Tasks {
   private async matchJobs(
     scan: Scan,
     all: Found[],
-    part: "boards" | "yc" | "linkedin" | "web-posts",
+    part: "boards" | "talent" | "yc" | "linkedin" | "web-posts",
   ) {
     const { store, llm } = this.deps;
     const { settings, checkpoint, errors, progress } = scan;

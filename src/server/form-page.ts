@@ -19,12 +19,15 @@ export interface RawField {
   autocomplete: string;
   /** How it is answered: typed in, picked from a native list, clicked, or searched. */
   how: "type" | "select" | "click" | "search" | "file";
+  /** A list that is typed in to find an option, and not only opened. */
+  typed: boolean;
   /** The page marks it as wrong. */
   invalid: boolean;
 }
 export interface RawForm {
   fields: RawField[];
-  buttons: { ref: string; label: string; sends: boolean }[];
+  /** `times`: how many with the same words, of which only the first is given. */
+  buttons: { ref: string; label: string; sends: boolean; times: number }[];
   /** What the page shows in words, for the posting and for a confirmation. */
   text: string;
   alerts: string[];
@@ -86,7 +89,10 @@ export function readForm(stamp: string): RawForm {
       (item.getAttribute(name) ?? "")
         .split(/\s+/)
         .filter(Boolean)
-        .map((id) => wordsOf((item.getRootNode() as Document | ShadowRoot).getElementById?.(id)))
+        .map((id) => (item.getRootNode() as Document | ShadowRoot).getElementById?.(id))
+        // A button that opens a list also names itself, with the option it shows.
+        .filter((named) => named !== item)
+        .map(wordsOf)
         .join(" "),
     );
 
@@ -117,8 +123,30 @@ export function readForm(stamp: string): RawForm {
     );
     return ref;
   };
+  /** Around the box to type in, older lists have a frame that is only called a combobox. */
+  const frames = (item: Element) =>
+    item.getAttribute("role") === "combobox" &&
+    !(item instanceof HTMLInputElement) &&
+    item.querySelector("input:not([type=hidden])") !== null;
+  /** Opens a list of options, or offers one while you type, however the page is built. */
+  const isList = (item: Element) => {
+    if (item instanceof HTMLSelectElement || frames(item)) return false;
+    if (item.getAttribute("role") === "combobox") return true;
+    if (item.matches("button,[role=button]")) return item.getAttribute("aria-haspopup") === "listbox"; // prettier-ignore
+    return (
+      item instanceof HTMLInputElement &&
+      !/^(hidden|submit|button|checkbox|radio|file|search)$/.test(item.type) &&
+      item.getAttribute("role") !== "searchbox" &&
+      (/^(list|both)$/.test(item.getAttribute("aria-autocomplete") ?? "") ||
+        item.getAttribute("aria-haspopup") === "listbox" ||
+        item.classList.contains("pac-target-input") ||
+        Boolean(item.closest("[role=combobox]")))
+    );
+  };
   const isControl = (item: Element) =>
-    item.matches("input:not([type=hidden]),select,textarea,[role=combobox],[role=radio],[role=checkbox]"); // prettier-ignore
+    isList(item) ||
+    (!frames(item) &&
+      item.matches("input:not([type=hidden]),select,textarea,[role=radio],[role=checkbox]"));
 
   /** The nearest words around a control that belong to no other control. */
   const nearby = (items: Element[], skip: string[] = []): string => {
@@ -139,10 +167,12 @@ export function readForm(stamp: string): RawForm {
   const GENERIC = /^(or |drag|drop|attach|upload|browse|choose|select( a)? file|click|no file|enter manually|anexar|escolher)/i; // prettier-ignore
   const labelFor = (item: Element): string => {
     const group = item.closest("fieldset,[role=group]");
+    const frame = parentOf(item)?.closest("[role=combobox]");
     const own = [
       squeeze([...((item as Box).labels ?? [])].map(wordsOf).join(" ")),
       byIds(item, "aria-labelledby"),
       squeeze(item.getAttribute("aria-label")),
+      frame && (byIds(frame, "aria-labelledby") || squeeze(frame.getAttribute("aria-label"))),
     ].find(Boolean);
     if (own && !((item as Box).type === "file" && GENERIC.test(own))) return own;
     const around =
@@ -214,6 +244,7 @@ export function readForm(stamp: string): RawForm {
       value: [],
       limit: limit > 0 && limit < 100_000 ? limit : null,
       autocomplete: item.getAttribute("autocomplete") ?? "",
+      typed: false,
       invalid: wrong(item),
       ...field,
     });
@@ -291,7 +322,8 @@ export function readForm(stamp: string): RawForm {
         add(item, { type: "file", how: "file", value: [...(input?.files ?? [])].map((it) => it.name) }); // prettier-ignore
       continue;
     }
-    if (role === "combobox" && !(item instanceof HTMLSelectElement)) {
+    if (isList(item)) {
+      used.add(item);
       // Once something is chosen, the box to type in is often see-through behind it.
       const drawn = [item, parentOf(item), parentOf(parentOf(item) ?? item)];
       if (!item.checkVisibility() || !drawn.some((up) => up && visible(up))) continue;
@@ -303,6 +335,7 @@ export function readForm(stamp: string): RawForm {
       add(item, {
         type: "choice",
         how: "search",
+        typed: input !== null && !input.readOnly,
         value: shown && !/^(select|choose|search|start typing|selecione)/i.test(shown) ? [shown] : [], // prettier-ignore
       });
       continue;
@@ -315,6 +348,17 @@ export function readForm(stamp: string): RawForm {
           : null;
     if (typed) {
       if (!visible(item) || typed.readOnly || role === "searchbox") continue;
+      const offered = [...(input?.list?.options ?? [])].map((it) => squeeze(it.value || it.text));
+      if (offered.some(Boolean)) {
+        add(item, {
+          type: "choice",
+          how: "type",
+          typed: true,
+          options: offered.filter(Boolean).slice(0, 1000),
+          value: typed.value ? [typed.value] : [],
+        });
+        continue;
+      }
       add(item, {
         type: typed instanceof HTMLTextAreaElement ? "long" : (TYPES[kind] ?? "text"),
         how: "type",
@@ -366,8 +410,10 @@ export function readForm(stamp: string): RawForm {
     );
     if (!label || label.length > 60) continue;
     if (link && item.getAttribute("role") !== "button" && !/\bapply\b|candidat|inscrev|postular|^(next|continue)\b/i.test(label)) continue; // prettier-ignore
-    if (buttons.some((other) => other.label === label) && !sends) continue;
-    buttons.push({ ref: mark([item]), label, sends });
+    const twin = buttons.find((other) => other.label === label);
+    if (twin) twin.times += 1;
+    if (twin && !sends) continue;
+    buttons.push({ ref: mark([item]), label, sends, times: 1 });
   }
 
   const shown = (over ?? document.body) as HTMLElement | null;
@@ -393,4 +439,113 @@ export function readForm(stamp: string): RawForm {
         })),
     },
   };
+}
+
+/**
+ * The rows a list offers right now. Many are not marked as options at all, so what counts then is
+ * what turned up by the box since it was touched: call it with `mark` before touching it. Each row
+ * gets its number as `data-herald-row`, to press it. Runs in the page, like `readForm`.
+ */
+export function readRows({ ref, mark }: { ref: string; mark: boolean }): string[] {
+  const everything = (root: ParentNode): Element[] =>
+    [...root.querySelectorAll("*")].flatMap((item) =>
+      item.shadowRoot ? [item, ...everything(item.shadowRoot)] : [item],
+    );
+  const squeeze = (text: string | null | undefined) => (text ?? "").replace(/\s+/g, " ").trim();
+  const all = everything(document);
+  const memory = window as unknown as { heraldRows?: WeakSet<Element> };
+  const visible = (item: Element) => {
+    const box = item.getBoundingClientRect();
+    return (
+      box.width > 2 &&
+      box.height > 2 &&
+      item.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+    );
+  };
+  const ROWS = 'li,a,button,[role=option],[role=menuitem],[class*="item" i],[class*="option" i],[class*="result" i],[class*="suggestion" i]'; // prettier-ignore
+  const rows = all.filter((item) => item.matches(ROWS));
+  if (mark) {
+    memory.heraldRows = new WeakSet(rows.filter(visible));
+    return [];
+  }
+  const control = all.find((item) => item.getAttribute("data-herald") === ref);
+  if (!control) return [];
+  for (const item of all) item.removeAttribute("data-herald-row");
+  const isNew = (item: Element) => !memory.heraldRows?.has(item);
+  const off = (item: Element) => item.getAttribute("aria-disabled") === "true";
+  const usable = (some: Element[]) => some.filter((item) => visible(item) && !off(item));
+
+  // The box itself says which list is its own.
+  const frame = control.closest("[role=combobox]") ?? control;
+  const ids = [control, frame].flatMap(
+    (item) =>
+    `${item.getAttribute("aria-controls") ?? ""} ${item.getAttribute("aria-owns") ?? ""}`.split(/\s+/), // prettier-ignore
+  );
+  const own = all.filter((item) => item.id && ids.includes(item.id));
+  const inOwn = usable(rows.filter((item) => own.some((list) => list.contains(item))));
+  const options = (some: Element[]) => some.filter((item) => item.getAttribute("role") === "option"); // prettier-ignore
+
+  // Otherwise the rows of a popup that opened close to it.
+  const near = () => {
+    const box = control.getBoundingClientRect();
+    const POPUP = /auto-?complete|type-?ahead|suggest|dropdown|drop-down|result|listbox|pac-container|menu|options|predictions/i; // prettier-ignore
+    return usable(rows).filter((item) => {
+      if (!isNew(item) || item === control || item.contains(control)) return false;
+      const at = item.getBoundingClientRect();
+      if (at.right < box.left || at.left > box.right) return false;
+      if (at.top > box.bottom + 500 || at.bottom < box.top - 500) return false;
+      for (
+        let up: Element | null = item, step = 0;
+        up && step < 5;
+        up = up.parentElement, step += 1
+      )
+        if (up !== document.body && POPUP.test(`${up.id} ${up.getAttribute("class") ?? ""}`))
+          return true;
+      return false;
+    });
+  };
+  const found = [
+    options(inOwn),
+    usable(options(rows)).filter(isNew),
+    inOwn.filter(isNew),
+    near(),
+  ].find((some) => some.length);
+  // The rows, and neither the box around them nor the parts each is drawn from.
+  const kindOf = (item: Element) => `${item.tagName}.${item.classList[0] ?? ""}`;
+  const holdsRows = (item: Element) => {
+    const inside = (found ?? []).filter((other) => other !== item && item.contains(other));
+    return inside.some((one) =>
+      inside.some(
+        (two) =>
+          one !== two && one.parentElement === two.parentElement && kindOf(one) === kindOf(two),
+      ),
+    );
+  };
+  const each = (found ?? []).filter((item) => !holdsRows(item));
+  const outer = each.filter(
+    (item) => !each.some((other) => other !== item && other.contains(item)),
+  );
+  // Where only the box around the rows was found, the rows are what is stacked inside it.
+  const stacked = (box: Element): Element[] => {
+    if (box.matches("li,a,button,[role=option],[role=menuitem]")) return [box];
+    const parts = [...box.children].filter(visible);
+    const [first] = parts;
+    if (!first) return [box];
+    if (parts.length === 1)
+      return squeeze((first as HTMLElement).innerText) === squeeze((box as HTMLElement).innerText)
+        ? stacked(first)
+        : [box];
+    const below = parts.every((part, index) => {
+      const above = parts[index - 1];
+      return !above || part.getBoundingClientRect().top >= above.getBoundingClientRect().bottom - 2;
+    });
+    return below && parts.every((part) => kindOf(part) === kindOf(first)) ? parts : [box];
+  };
+  const NOT_ROWS = /^(no (results?|options?|matches|locations?)|not found|loading|searching|start typing|type (to|at least)|keep typing|nenhum|sem resultado|carregando|buscando|digite|powered by)/i; // prettier-ignore
+  const shown = (outer.length === 1 ? outer.flatMap(stacked) : outer)
+    .map((item) => ({ item, text: squeeze((item as HTMLElement).innerText || item.textContent) }))
+    .filter(({ text }) => text && text.length < 300 && !NOT_ROWS.test(text))
+    .slice(0, 300);
+  shown.forEach(({ item }, index) => item.setAttribute("data-herald-row", String(index)));
+  return shown.map(({ text }) => text);
 }

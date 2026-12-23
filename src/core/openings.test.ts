@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { applyWay, compareJobs, kindOf, type JobSort } from "./openings.ts";
+import {
+  applyWay,
+  companiesOf,
+  companyKey,
+  compareJobs,
+  kindOf,
+  type JobSort,
+} from "./openings.ts";
 import type { Job, Poster } from "./types.ts";
 
 const poster: Poster = { name: "Ana Souza", headline: "", url: "", degree: 2 };
@@ -55,6 +62,23 @@ describe("how you apply", () => {
     ])
       expect(applyWay({ emails: [], poster, how })).toBe("site");
   });
+});
+
+test("one company is one choice, however its name is written", () => {
+  const jobs = ["Summit", "SUMMIT", "Summit Inc.", "Summit", "Acme", "", "micro1", "micro1"];
+  expect(companiesOf(jobs.map((company) => ({ company })))).toEqual([
+    { key: "summit", name: "Summit", count: 4 },
+    { key: "micro1", name: "micro1", count: 2 },
+    { key: "acme", name: "Acme", count: 1 },
+    { key: "-", name: "Company not named", count: 1 },
+  ]);
+  for (const [one, other] of [
+    ["AI/R", "AIR"],
+    ["Bain & Company", "Bain"],
+    ["Inc", ""],
+    ["日本", "中国"],
+  ] as const)
+    expect(companyKey({ company: one })).not.toBe(companyKey({ company: other }));
 });
 
 test("each order puts the right job first", () => {

@@ -3,7 +3,9 @@ import {
   Bell,
   BellRing,
   Briefcase,
+  Building2,
   Check,
+  ChevronDown,
   ClipboardList,
   Copy,
   ExternalLink,
@@ -19,6 +21,8 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { Command } from "cmdk";
+import { Popover } from "radix-ui";
 import { useState } from "react";
 import {
   NOTE_MAX,
@@ -30,10 +34,14 @@ import {
 } from "@core/types.ts";
 import {
   applyWay,
+  companiesOf,
+  companyKey,
+  companyName,
   compareJobs,
   kindOf,
   SORTS,
   type ApplyWay,
+  type CompanyCount,
   type JobSort,
 } from "@core/openings.ts";
 import { applyAddress, openingPage } from "@core/apply.ts";
@@ -103,11 +111,12 @@ function sift(
     search: string;
     on: PostedOn | null;
     way: ApplyWay | null;
+    company: string | null;
     tags: Tag[];
     sort: JobSort;
   },
 ) {
-  const { view, on, way, tags } = wanted;
+  const { view, on, way, company, tags } = wanted;
   const words = wanted.search.toLowerCase().split(/\s+/).filter(Boolean);
   const shown = jobs.filter(VIEWS[view] ?? VIEWS.review).filter((job) => {
     const hay = `${job.title} ${job.company} ${job.location}`.toLowerCase();
@@ -115,22 +124,24 @@ function sift(
   });
   const bySite = (job: Job) => !on || postedOn(job, on);
   const byWay = (job: Job) => !way || applyWay(job) === way;
+  const byCompany = (job: Job) => !company || companyKey(job) === company;
   // With two tags chosen, a job needs both: "startup" and "equity" is a narrower wish.
   const byTags = (job: Job) => {
     const has = tagsOf(job);
     return tags.every((tag) => has.includes(tag));
   };
-  const list = shown.filter((job) => bySite(job) && byWay(job) && byTags(job));
+  const list = shown.filter((job) => bySite(job) && byWay(job) && byCompany(job) && byTags(job));
   return {
     list: list.sort(compareJobs[wanted.sort]),
     sites: Object.groupBy(
-      shown.filter((job) => byWay(job) && byTags(job)),
+      shown.filter((job) => byWay(job) && byCompany(job) && byTags(job)),
       siteOf,
     ),
     ways: Object.groupBy(
-      shown.filter((job) => bySite(job) && byTags(job)),
+      shown.filter((job) => bySite(job) && byCompany(job) && byTags(job)),
       applyWay,
     ),
+    companies: companiesOf(shown.filter((job) => bySite(job) && byWay(job) && byTags(job))),
     tagged: Object.fromEntries(
       TAGS.map((tag) => [tag, list.filter((job) => tagsOf(job).includes(tag)).length]),
     ),
@@ -149,6 +160,7 @@ export function Jobs() {
   const wanted = (query.tags ?? "").split(",");
   const tags = TAGS.filter((tag) => wanted.includes(tag));
   const way = pick(WAYS, query.apply);
+  const company = query.company || null;
   const sort = pick(SORTS, query.sort) ?? "suggested";
   const [search, setSearch] = useState("");
   const task = snapshot.tasks.jobs;
@@ -159,14 +171,37 @@ export function Jobs() {
     (job) => job.status === "new" && reachable(job) && (job.score ?? 0) >= minScore,
   ).length;
 
-  const { list, sites, ways, tagged } = sift(snapshot.jobs, { view, search, on, way, tags, sort });
-  const filtered = Boolean(search.trim() || on || way || tags.length);
+  const { list, sites, ways, companies, tagged } = sift(snapshot.jobs, {
+    view,
+    search,
+    on,
+    way,
+    company,
+    tags,
+    sort,
+  });
+  const filtered = Boolean(search.trim() || on || way || company || tags.length);
   const siteCount = (site: JobSource) => sites[site]?.length ?? 0;
   const listings = (Object.keys(sites) as JobSource[])
     .filter((site) => site !== "linkedin-posts")
     .reduce((sum, site) => sum + siteCount(site), 0);
 
   const selected = query.id ? snapshot.jobs.find((job) => job.id === query.id) : undefined;
+  const chosenCompany = company
+    ? (companies.find((item) => item.key === company)?.name ??
+      snapshot.jobs.find((job) => companyKey(job) === company)?.company ??
+      company)
+    : null;
+  /** The other jobs of the selected one's company, in the view you are in. */
+  const siblings = selected
+    ? snapshot.jobs.filter(
+        (job) =>
+          job.id !== selected.id &&
+          (VIEWS[view] ?? VIEWS.review)(job) &&
+          companyKey(job) === companyKey(selected),
+      ).length
+    : 0;
+  const clear = { on: null, kind: null, apply: null, tags: null, company: null };
   const counts = Object.fromEntries(
     (Object.keys(VIEWS) as View[]).map((key) => [key, snapshot.jobs.filter(VIEWS[key]).length]),
   );
@@ -215,6 +250,12 @@ export function Jobs() {
               className="pl-9"
             />
           </div>
+          <CompanyFilter
+            chosen={company}
+            name={chosenCompany}
+            companies={companies}
+            onChange={(next) => setQuery({ company: next })}
+          />
           <div className="mb-3 flex gap-2">
             <Select
               label="Where it is posted"
@@ -287,7 +328,7 @@ export function Jobs() {
                     size="sm"
                     onClick={() => {
                       setSearch("");
-                      setQuery({ on: null, kind: null, apply: null, tags: null });
+                      setQuery(clear);
                     }}
                   >
                     Clear filters
@@ -315,7 +356,16 @@ export function Jobs() {
         </div>
         <div className={cx("min-w-0", !selected && "max-lg:hidden")}>
           {selected ? (
-            <Detail key={selected.id} job={selected} snapshot={snapshot} />
+            <Detail
+              key={selected.id}
+              job={selected}
+              snapshot={snapshot}
+              siblings={company === companyKey(selected) ? 0 : siblings}
+              onSiblings={() => {
+                setSearch("");
+                setQuery({ ...clear, company: companyKey(selected) });
+              }}
+            />
           ) : (
             <Panel>
               <Empty icon={<Mail />} title="Pick a job">
@@ -379,6 +429,88 @@ export function Jobs() {
   );
 }
 
+/** There can be hundreds, so it is searched and not only scrolled. */
+function CompanyFilter({
+  chosen,
+  name,
+  companies,
+  onChange,
+}: {
+  chosen: string | null;
+  /** What the chosen one is called. */
+  name: string | null;
+  companies: CompanyCount[];
+  onChange: (key: string | null) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const choose = (key: string | null) => {
+    onChange(key);
+    setOpen(false);
+  };
+  const row = "flex h-9 cursor-pointer items-center gap-3 rounded-lg px-2.5 text-13 data-[selected=true]:bg-sunken max-md:h-11"; // prettier-ignore
+  return (
+    <Popover.Root open={open} onOpenChange={setOpen}>
+      <div className="mb-2 flex gap-1">
+        <Popover.Trigger
+          aria-label={`Company: ${name ?? "any"}`}
+          className={cx(
+            "flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-lg border border-line-strong/70 bg-bg px-2 text-left text-13 outline-none focus-visible:border-accent max-md:h-11",
+            chosen && "border-accent",
+          )}
+        >
+          <Building2 className="size-3.5 shrink-0 text-faint" />
+          <span className="min-w-0 flex-1 truncate">{name ?? "Any company"}</span>
+          <ChevronDown className="size-4 shrink-0 text-faint" />
+        </Popover.Trigger>
+        {chosen && (
+          <Button size="sm" variant="ghost" aria-label="Any company" onClick={() => choose(null)}>
+            <X />
+          </Button>
+        )}
+      </div>
+      <Popover.Portal>
+        <Popover.Content
+          align="start"
+          sideOffset={6}
+          className="z-60 w-(--radix-popover-trigger-width) min-w-64 animate-pop overflow-hidden rounded-xl border bg-raised shadow-(--shadow)"
+        >
+          <Command
+            label="Companies"
+            // Its own matching also takes letters far apart, which among names finds too many.
+            filter={(_, search, words) =>
+              words?.[0]?.toLowerCase().includes(search.trim().toLowerCase()) ? 1 : 0
+            }
+          >
+            <Command.Input
+              placeholder={`Search ${companies.length} companies`}
+              className="h-10 w-full border-b bg-transparent px-3.5 text-13 outline-none placeholder:text-faint max-md:h-11 max-md:text-base"
+            />
+            <Command.List className="max-h-72 overflow-y-auto p-1 [scrollbar-width:thin]">
+              <Command.Empty className="px-2.5 py-3 text-13 text-faint">
+                No company by that name here
+              </Command.Empty>
+              {companies.map(({ key, name, count }) => (
+                <Command.Item
+                  key={key}
+                  value={key}
+                  keywords={[name]}
+                  onSelect={() => choose(key)}
+                  className={cx(row, key === chosen && "font-medium text-accent-ink")}
+                >
+                  <span className="min-w-0 flex-1 truncate" title={name}>
+                    {name}
+                  </span>
+                  <span className="tab text-faint">{count}</span>
+                </Command.Item>
+              ))}
+            </Command.List>
+          </Command>
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
+  );
+}
+
 function Score({ score }: { score: number | null }) {
   if (score === null) return <span className="text-2xs text-faint">–</span>;
   return (
@@ -428,9 +560,12 @@ function JobRow({
       <Score score={job.score} />
       <div className="min-w-0 flex-1">
         <div className="truncate font-medium leading-snug">{job.title}</div>
-        <div className="truncate text-13 text-soft">
-          {job.company}
-          {job.location ? ` · ${job.location}` : ""}
+        <div className="mt-0.5 flex items-center gap-1.5 text-13">
+          <Building2 className="size-3.5 shrink-0 text-faint" />
+          <span className="max-w-[70%] shrink-0 truncate font-medium" title={companyName(job)}>
+            {companyName(job)}
+          </span>
+          {job.location && <span className="min-w-0 truncate text-soft">{job.location}</span>}
         </div>
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
           {job.status !== "new" && <JobStatusPill job={job} />}
@@ -497,7 +632,18 @@ function JobTagPills({ job, className }: { job: Job; className?: string }) {
   );
 }
 
-function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
+function Detail({
+  job,
+  snapshot,
+  siblings,
+  onSiblings,
+}: {
+  job: Job;
+  snapshot: Snapshot;
+  /** How many more this company has in the view, and the way to list them. */
+  siblings: number;
+  onSiblings: () => void;
+}) {
   const [reminding, setReminding] = useState(false);
   const description = useDescription(job);
   const { busy, setBusy, run } = useRun();
@@ -548,7 +694,19 @@ function Detail({ job, snapshot }: { job: Job; snapshot: Snapshot }) {
           <div className="min-w-0 flex-1">
             <h2 className="text-lg font-semibold leading-snug tracking-tight">{job.title}</h2>
             <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-13 text-soft">
-              <span className="font-medium text-ink">{job.company}</span>
+              <span className="inline-flex items-center gap-1 font-medium text-ink">
+                <Building2 className="size-3.5 shrink-0" />
+                {companyName(job)}
+              </span>
+              {siblings > 0 && (
+                <button
+                  type="button"
+                  onClick={onSiblings}
+                  className="text-accent-ink hover:underline max-md:min-h-11"
+                >
+                  {siblings} more from them
+                </button>
+              )}
               {job.location && (
                 <span className="inline-flex max-w-full items-center gap-1" title={job.location}>
                   <MapPin className="size-3.5 shrink-0" />

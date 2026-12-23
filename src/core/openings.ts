@@ -25,6 +25,34 @@ export function applyWay(job: Pick<Job, "emails" | "poster" | "how" | "strider">
   return job.poster ? "message" : "site";
 }
 
+/** What tells companies apart. "Summit Inc." and "SUMMIT" are one; one without a name is "-". */
+export const companyKey = ({ company }: Pick<Job, "company">) => {
+  const name = company
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}+#&]+/gu, " ")
+    .trim();
+  return name.replace(/ (inc|llc|ltd|ltda|gmbh|corp|limited)$/, "") || "-";
+};
+export const companyName = ({ company }: Pick<Job, "company">) =>
+  company.trim() || "Company not named";
+
+export interface CompanyCount {
+  key: string;
+  name: string;
+  count: number;
+}
+/** The companies behind these jobs, the ones with the most first. Named as most of theirs are. */
+export function companiesOf(jobs: Pick<Job, "company">[]): CompanyCount[] {
+  const groups = Object.entries(Object.groupBy(jobs, companyKey));
+  return groups
+    .map(([key, group = []]) => {
+      const names = Object.entries(Object.groupBy(group, companyName));
+      names.sort(([, a = []], [, b = []]) => b.length - a.length);
+      return { key, name: names[0]?.[0] ?? key, count: group.length };
+    })
+    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+}
+
 /** Something happened since you applied: a reminder is due, or they wrote back. */
 export const hasNews = (job: Pick<Job, "reminder" | "replies">) =>
   Boolean(job.reminder?.due) ||

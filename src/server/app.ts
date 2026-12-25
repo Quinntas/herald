@@ -3,10 +3,12 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
 import type { SsiHabits, SsiScore } from "../core/ssi.ts";
-import { applyAddress } from "../core/apply.ts";
+import { applyAddress, isShortLink } from "../core/apply.ts";
+import { formAddress } from "../core/fill.ts";
+import { postAddress } from "../core/posts.ts";
 import { formIn } from "../core/tags.ts";
 import { REPLY_KINDS, STYLE_NAMES, type Card, type Job, type Settings } from "../core/types.ts";
-import { companyPage, EasyApplyOnly } from "./apply-link.ts";
+import { companyPage, EasyApplyOnly, follow } from "./apply-link.ts";
 import { readApplyPage } from "./apply-page.ts";
 import { Auth, AuthError, type AuthState } from "./auth.ts";
 import { BrowserError, type Browsers } from "./browser.ts";
@@ -754,14 +756,27 @@ export function createApp(options: AppOptions) {
           z.union([z.object({ jobId: id }), z.object({ address: text(2000) })]),
         );
         filler.mustBeFree();
-        const jobId = "jobId" in input ? input.jobId : null;
-        const url = await ("jobId" in input
-          ? formOf(input.jobId)
-          : companyPage(input.address, readLinkedIn));
+        let jobId = "jobId" in input ? input.jobId : null;
+        let address = "address" in input ? input.address : "";
+        const given = formAddress(address);
+        if ("url" in given && isShortLink(given.url)) address = await follow(given.url);
+        const post = postAddress(address);
+        if (post) {
+          const { job, description } = await tasks.jobFromPost(post);
+          if (job.emails.length) {
+            await filler.startEmail(job.url, job);
+            return ok();
+          }
+          // It wants a message or a comment. The job's own page is where those are written.
+          if (!applyAddress(job, description)) return json({ ok: true, jobId: job.id });
+          jobId = job.id;
+        }
+        const url = await (jobId ? formOf(jobId) : companyPage(address, readLinkedIn));
         // Where the page only takes emails, there is no form to open a window for. One that cannot
         // be read this way is read in the window.
         const page = await readApplyPage(url).catch(() => null);
-        if (page?.emails.length && !page.form) await filler.startEmail(page, jobId);
+        if (page?.emails.length && !page.form)
+          await filler.startEmail(page.url, await tasks.jobByEmail(page, jobId));
         else {
           const form = page?.onward ? await companyPage(page.onward, readLinkedIn) : url;
           await filler.start({ url: form, jobId });

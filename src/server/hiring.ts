@@ -1,6 +1,7 @@
+import { cleanUrl } from "../core/posts.ts";
 import type { Poster, Settings } from "../core/types.ts";
 import { applyEmails, ROLE, TECH } from "./jobs.ts";
-import { cleanUrl, postedFromUrl } from "./pages.ts";
+import { postedFromUrl } from "./pages.ts";
 
 /**
  * Hiring posts: people writing "we're hiring" in the feed, which LinkedIn Jobs never lists. They

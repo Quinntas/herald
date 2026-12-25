@@ -352,11 +352,9 @@ export class Filler {
     return id;
   }
 
-  /** A page that takes applications by email needs no window: the email is written instead. */
-  async startEmail(page: ApplyPage, jobId: string | null) {
-    this.mustBeFree();
-    const job = await this.deps.tasks.jobByEmail(page, jobId);
-    await this.begin(page.url, job);
+  /** What takes applications by email needs no window: the email is written instead. */
+  async startEmail(address: string, job: Job) {
+    await this.begin(address, job);
     this.writeEmail(job);
   }
 

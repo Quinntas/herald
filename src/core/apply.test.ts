@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { applyAddress, applyOnLinkedIn, behindShortLink, openingPage } from "./apply.ts";
 import { formAddress, linkedinJobId } from "./fill.ts";
+import { postAddress } from "./posts.ts";
 import type { Job } from "./types.ts";
 
 const post = (patch: Partial<Job>) =>
@@ -91,4 +92,25 @@ test("tells Easy Apply, and a posting with no way to apply", () => {
 test("finds where a short link leads", () => {
   expect(behindShortLink('<a class="a" data-tracking-control-name="external_url_click" data-x href="https://acme.com/jobs/1?a=1&amp;b=2">')).toBe("https://acme.com/jobs/1?a=1&b=2"); // prettier-ignore
   expect(behindShortLink("<p>Gone</p>")).toBeNull();
+});
+
+test("an address opens a LinkedIn post only when it is one, and loses who shared it", () => {
+  const post = "linkedin.com/posts/ana_vaga-share-7538288394557128707-RFq5";
+  for (const text of [
+    `https://www.${post}/?utm_source=share&rcm=ABC`,
+    ` ${post} `,
+    `http://br.${post}#x`,
+  ])
+    // prettier-ignore
+    expect(postAddress(text)).toBe(`https://www.${post}`);
+  const feed = "https://www.linkedin.com/feed/update/urn:li:activity:7538288395073028096";
+  expect(postAddress(`${feed}/?origin=x`)).toBe(feed);
+  for (const text of [
+    "",
+    "hello",
+    "https://www.linkedin.com/jobs/view/4400000001/",
+    `https://acme.com/?from=${post}`,
+  ])
+    // prettier-ignore
+    expect(postAddress(text)).toBeNull();
 });

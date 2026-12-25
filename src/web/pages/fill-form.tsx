@@ -13,7 +13,9 @@ import {
   X,
 } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import { canInvent, canRedraft, fillProblem, formAddress, isEmpty } from "@core/fill.ts";
+import { postAddress } from "@core/posts.ts";
 import type {
   Cv,
   FillButton,
@@ -33,7 +35,13 @@ import { EmailPanel, useDescription, useRun } from "./application-email.tsx";
 
 /** Opens a form and shows it. The same for an address you paste and for a job's own button. */
 export async function openForm(from: { address: string } | { jobId: string }) {
-  if (await act("fill/start", from)) navigate(href("/jobs", { tab: "fill" }));
+  try {
+    const { jobId } = await api<{ jobId?: string }>("fill/start", from);
+    if (jobId) toast("This post asks for a message or a comment. It is in your list now");
+    navigate(href("/jobs", jobId ? { id: jobId } : { tab: "fill" }));
+  } catch (error) {
+    report(error);
+  }
 }
 
 /** An application form on any website, filled in with you: every step waits for your approval. */
@@ -87,7 +95,8 @@ function ByEmail({ session }: { session: FillSession }) {
           <Mail className="mt-0.5 size-3.5 shrink-0" />
           <span>
             This one is applied to by email.
-            {job?.how && ` The page says: “${job.how}”`}
+            {job?.how &&
+              ` The ${job.source === "linkedin-posts" ? "post" : "page"} says: “${job.how}”`}
           </span>
         </p>
       </Panel>
@@ -123,7 +132,8 @@ function Start() {
   const [address, setAddress] = useState("");
   const [busy, setBusy] = useState(false);
   const fill = useSettings("fill");
-  const checked = address.trim() ? formAddress(address) : null;
+  const post = postAddress(address);
+  const checked = post ? { url: post } : address.trim() ? formAddress(address) : null;
   const problem = checked && "problem" in checked ? checked.problem : null;
   return (
     <Panel title="Fill in an application form">
@@ -139,10 +149,10 @@ function Start() {
         }}
       >
         <Field
-          label="Address of the job or its form"
+          label="Address of the job, its form or a LinkedIn post"
           hint={
             problem ??
-            "Any website, or a job on LinkedIn that applies on the company's site. If it takes applications by email, Herald writes the email instead."
+            "Any website, a job on LinkedIn that applies on the company's site, or a post on LinkedIn, which Claude reads to see how to apply. If that is by email, Herald writes the email instead."
           }
         >
           {(id) => (
@@ -162,7 +172,7 @@ function Start() {
                 className="h-10 max-md:h-11"
                 disabled={busy || !checked || Boolean(problem)}
               >
-                {busy ? "Opening…" : "Open"}
+                {busy ? (post ? "Reading the post…" : "Opening…") : "Open"}
               </Button>
             </div>
           )}

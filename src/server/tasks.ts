@@ -94,6 +94,7 @@ import {
   hiringPostsSchema,
   hiringReadPrompt,
   hiringReadSchema,
+  type PostRead,
   pickPrompt,
   pickSchema,
   postPrompt,
@@ -267,6 +268,8 @@ export interface Deps {
   scanDir?: string;
   /** Reads the page a posting links to. Other than the web itself only in tests. */
   followLink?: (address: string) => Promise<ApplyPage | null>;
+  /** Reads a post on LinkedIn. Other than LinkedIn itself only in tests. */
+  readPost?: typeof readDiscussion;
 }
 
 const targetFrom = (item: Listed, why: string): Target => ({
@@ -402,6 +405,43 @@ export function readTags(
     batch: words.batch,
     by: "claude",
   };
+}
+
+/** The opening a hiring post is about, from what Claude read in it. */
+function jobOfPost(post: FeedPost, read: PostRead): Job {
+  // An address counts only when the post itself has it.
+  const inPost = applyEmails(post.text);
+  const applyTo = extractEmails(read.applyTo ?? "").find((email) => inPost.includes(email));
+  const job = toJob({
+    source: "linkedin-posts",
+    externalId: post.id,
+    title: clip(read.title, 140),
+    company: clip(read.company || post.poster.name, 100),
+    location: clip(read.location, 120),
+    remote: read.remote,
+    url: post.url,
+    description: post.text,
+    postedAt: post.postedAt,
+    salary: read.salary,
+    emails: applyTo ? [applyTo, ...inPost.filter((email) => email !== applyTo)] : inPost,
+    poster: post.poster,
+    how: read.how.trim() || null,
+  });
+  return {
+    ...job,
+    score: Math.max(0, Math.min(100, Math.round(read.score))),
+    fit: clip(read.fit, 200),
+    lang: read.lang,
+    tags: readTags(job, read),
+  };
+}
+
+/** A job you open to apply to is on the list again, unless you applied already. */
+function reopened(job: Job): Job {
+  if (["scheduled", "sending", "sent", "applied"].includes(job.status))
+    throw new TaskError(`You already applied to this one: ${job.title} at ${job.company}`);
+  const status = job.status === "dismissed" ? (job.email ? "drafted" : "new") : job.status;
+  return { ...job, status, hiddenAt: null };
 }
 
 const reachOfPost = (post: FeedPost, { home, settings }: Scan) =>
@@ -2027,39 +2067,10 @@ export class Tasks {
               read.add(post.id);
               continue;
             }
-            // An address counts only when the post itself has it.
-            const inPost = applyEmails(post.text);
-            const applyTo = extractEmails(result.applyTo ?? "").find((email) =>
-              inPost.includes(email),
-            );
-            const score = Math.max(0, Math.min(100, Math.round(result.score)));
-            const job = toJob({
-              source: "linkedin-posts",
-              externalId: post.id,
-              title: clip(result.title, 140),
-              company: clip(result.company || post.poster.name, 100),
-              location: clip(result.location, 120),
-              remote: result.remote,
-              url: post.url,
-              description: post.text,
-              postedAt: post.postedAt,
-              salary: result.salary,
-              emails: applyTo ? [applyTo, ...inPost.filter((email) => email !== applyTo)] : inPost,
-              poster: post.poster,
-              how: result.how.trim() || null,
-            });
-            await store.saveJob(
-              {
-                ...job,
-                score,
-                fit: clip(result.fit, 200),
-                lang: result.lang,
-                tags: readTags(job, result),
-                status: score < 35 ? "dismissed" : "new",
-              },
-              post.text,
-            );
-            if (score >= 35) scan.matched += 1;
+            const job = jobOfPost(post, result);
+            const good = (job.score ?? 0) >= 35;
+            await store.saveJob({ ...job, status: good ? "new" : "dismissed" }, post.text);
+            if (good) scan.matched += 1;
           }
           progress.good = scan.matched;
           await store.setMeta("postsRead", [...read].slice(-3000));
@@ -2153,6 +2164,59 @@ export class Tasks {
     return readApplyPage(await companyPage(address, (async () => null) as Browsers["read"]));
   }
 
+  /**
+   * The job a post on LinkedIn is about. Claude reads the post, and what its author added in the
+   * comments, for what it offers and how to apply. It joins the list.
+   */
+  async jobFromPost(address: string): Promise<{ job: Job; description: string }> {
+    const { store, llm } = this.deps;
+    const facts = await this.withReader((reader) =>
+      (this.deps.readPost ?? readDiscussion)(address, reader?.visit),
+    ).catch((error: unknown) => {
+      if (error instanceof LinkedInBusy)
+        throw new TaskError("LinkedIn asked Herald to slow down. Try again in a few minutes");
+      throw error;
+    });
+    if (!facts?.text)
+      throw new TaskError(
+        "LinkedIn does not show this post to visitors. It may be gone, or only for members",
+      );
+    const url = facts.url ?? address;
+    const added = facts.discussion.filter((reply) => reply.author === facts.author);
+    const post: FeedPost = {
+      id: url.match(/\d{19}/)?.[0] ?? Bun.hash(url).toString(36),
+      url,
+      text: [facts.text, ...added.map((reply) => reply.text)].join("\n\n"),
+      postedAt: facts.publishedAt,
+      // Without a profile to write to, the post itself is where to answer.
+      poster: {
+        name: facts.author ?? "Someone",
+        headline: "",
+        url: facts.authorUrl ?? url,
+        degree: null,
+      },
+      comments: facts.comments,
+      likes: facts.likes,
+      article: null,
+    };
+    const known = (await this.allJobs()).find(
+      (job) => job.id === `linkedin-posts:${post.id}` || job.url === url,
+    );
+    const found = known && (await store.job(known.id));
+    if (found) return { ...found, job: await store.saveJob(reopened(found.job)) };
+    const settings = await store.settings();
+    const { results } = await llm.ask({
+      ...hiringReadPrompt(settings, [post], await this.cvForScoring(settings)),
+      schema: hiringReadSchema,
+      model: settings.llm.model,
+      effort: "low",
+      label: "hiring post",
+    });
+    const [read] = results;
+    if (!read?.hiring) throw new TaskError("Claude found no job to apply to in this post");
+    return { job: await store.saveJob(jobOfPost(post, read), post.text), description: post.text };
+  }
+
   /** The job a page is about, ready for its email. One you pasted joins the list. */
   async jobByEmail(page: ApplyPage, jobId: string | null): Promise<Job> {
     const { store } = this.deps;
@@ -2175,11 +2239,8 @@ export class Tasks {
         postedAt: null,
         salary: null,
       });
-    if (["scheduled", "sending", "sent", "applied"].includes(job.status))
-      throw new TaskError(`You already applied to this one: ${job.title} at ${job.company}`);
-    const next = withPage(job, found?.description ?? "", page);
-    const status = job.status === "dismissed" ? (job.email ? "drafted" : "new") : job.status;
-    return store.saveJob({ ...next.job, status, hiddenAt: null }, next.description);
+    const next = withPage(reopened(job), found?.description ?? "", page);
+    return store.saveJob(next.job, next.description);
   }
 
   /** The best open matches with someone to write to. */

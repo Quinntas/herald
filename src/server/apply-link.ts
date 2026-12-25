@@ -8,7 +8,8 @@ export class EasyApplyOnly extends TaskError {}
 
 const AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
 
-async function follow(short: string): Promise<string> {
+/** One hop: where a lnkd.in link leads. */
+export async function follow(short: string): Promise<string> {
   const response = await fetch(short, {
     redirect: "manual",
     headers: { "user-agent": AGENT },

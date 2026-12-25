@@ -330,3 +330,57 @@ test("a hiring post's link is followed once, to find where to send the applicati
   await tasks.readApplyLinks();
   expect(followed).toHaveLength(4);
 });
+
+const POST_URL = "https://www.linkedin.com/posts/ana_hiring-activity-7538288395073028096-Z71D";
+const readsPost = (text: string, more: object = {}) => ({
+  readPost: async () => ({
+    author: "Ana Lima",
+    authorUrl: "https://www.linkedin.com/in/ana",
+    url: POST_URL,
+    text,
+    title: null,
+    comments: 2,
+    likes: 5,
+    publishedAt: now,
+    links: [],
+    newsletter: null,
+    discussion: [
+      { author: "Someone Else", text: "Write to me instead: other@elsewhere.com" },
+      { author: "Ana Lima", text: "CVs to jobs@acme.com" },
+    ],
+    ...more,
+  }),
+});
+const reading = (more: object = {}) => ({
+  results: [
+    { number: 1, hiring: true, title: "Engineer", company: "Acme", location: "", remote: true, salary: null, score: 20, fit: "", lang: "en", applyTo: "made-up@acme.com", how: "Send your CV", signs: [], equity: null, people: null, ...more }, // prettier-ignore
+  ],
+});
+
+test("a post you paste becomes a job, with the address its author gives and no other", async () => {
+  const { tasks, prompts } = scanner(() => reading(), readsPost("We are hiring an engineer"));
+  const { job, description } = await tasks.jobFromPost("https://www.linkedin.com/posts/shared");
+  // You picked it, so a low score does not hide it.
+  expect(job).toMatchObject({
+    id: "linkedin-posts:7538288395073028096",
+    url: POST_URL,
+    status: "new",
+    emails: ["jobs@acme.com"],
+    poster: { name: "Ana Lima", url: "https://www.linkedin.com/in/ana" },
+  });
+  expect(description).not.toContain("elsewhere");
+  // Pasted again it is the same job, not read twice, and back if it was hidden.
+  await store.saveJob({ ...job, status: "dismissed", hiddenAt: now });
+  expect((await tasks.jobFromPost(POST_URL)).job).toMatchObject({ status: "new", hiddenAt: null });
+  expect(prompts).toHaveLength(1);
+  await store.saveJob({ ...job, status: "sent" });
+  await expect(tasks.jobFromPost(POST_URL)).rejects.toThrow("already applied");
+});
+
+test("a post with no job, or that nobody can see, says so and adds nothing", async () => {
+  const chat = scanner(() => reading({ hiring: false }), readsPost("Ten lessons on Postgres"));
+  await expect(chat.tasks.jobFromPost(POST_URL)).rejects.toThrow("no job to apply to");
+  const hidden = scanner(() => reading(), { readPost: async () => null });
+  await expect(hidden.tasks.jobFromPost(POST_URL)).rejects.toThrow("only for members");
+  expect(await store.jobsWith("new", "dismissed")).toEqual([]);
+});

@@ -1,3 +1,4 @@
+import { cleanUrl } from "../core/posts.ts";
 import type { Reply } from "../core/types.ts";
 import { htmlToText } from "./jobs.ts";
 import { linkedinLinks, newsletterIn, parsePosts, readPage, type Visit } from "./pages.ts";
@@ -13,6 +14,10 @@ export interface PageFacts {
   comments: number;
   likes: number;
   author: string | null;
+  /** The author's profile or page. */
+  authorUrl: string | null;
+  /** The address LinkedIn gives the post, whichever one opened it. */
+  url: string | null;
   title: string | null;
   text: string | null;
   publishedAt: number | null;
@@ -37,6 +42,16 @@ const name = (value: unknown): string | null => {
   if (Array.isArray(value)) return name(value[0]);
   if (typeof value === "object" && "name" in (value as Ld)) return String((value as Ld).name);
   return typeof value === "string" ? value : null;
+};
+
+const address = (value: unknown): string | null => {
+  const url = value && typeof value === "object" ? (value as Ld).url : null;
+  // Visitors are shown the address of the author's country: "co.linkedin.com/in/…".
+  return typeof url === "string"
+    ? url
+        .replace(/^https?:\/\/\w+\.linkedin\.com\//, "https://www.linkedin.com/")
+        .replace(/[?#].*$/, "")
+    : null;
 };
 
 /** Comments in the page markup, for articles whose structured data leaves them out. */
@@ -123,6 +138,8 @@ async function fromCard(html: string): Promise<PageFacts | null> {
     comments: card.comments,
     likes: card.likes,
     author: card.author || null,
+    authorUrl: null,
+    url: card.url,
     title: null,
     text: card.text.slice(0, 6000),
     publishedAt: card.postedAt,
@@ -165,6 +182,8 @@ export async function parseDiscussion(html: string): Promise<PageFacts | null> {
     comments: count(main, "Comment") ?? 0,
     likes: count(main, "Like") ?? 0,
     author: name(main.author) ?? name(main.creator),
+    authorUrl: address(main.author) ?? address(main.creator),
+    url: cleanUrl(String(main["@id"] ?? "")),
     title: article?.title ?? null,
     text: text ? text.slice(0, 6000) : null,
     publishedAt: Number.isNaN(published) ? null : published,

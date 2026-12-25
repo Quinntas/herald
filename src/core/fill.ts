@@ -340,7 +340,7 @@ export function formAddress(text: string): { url: string } | { problem: string }
   if (/(^|\.)linkedin\.com$/i.test(host))
     return {
       problem:
-        "Paste the address of the job itself (linkedin.com/jobs/view/…), or of the company's form",
+        "Paste the address of the job (linkedin.com/jobs/view/…), of the post, or of the company's form",
     };
   return { url: url.href };
 }

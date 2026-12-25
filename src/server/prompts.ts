@@ -145,6 +145,8 @@ export const hiringReadSchema = z.object({
   ),
 });
 
+export type PostRead = z.infer<typeof hiringReadSchema>["results"][number];
+
 export const applicationsSchema = z.object({
   emails: z.array(
     z.object({

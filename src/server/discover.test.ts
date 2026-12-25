@@ -4,7 +4,8 @@ import type { Settings } from "../core/types.ts";
 import { amount } from "./cards/numbers.ts";
 import { contactIn, signatureFor } from "./cv.ts";
 import { closeness } from "./discover.ts";
-import { cleanUrl, parseNewsletter, parsePosts, postedFromUrl } from "./pages.ts";
+import { cleanUrl } from "../core/posts.ts";
+import { parseNewsletter, parsePosts, postedFromUrl } from "./pages.ts";
 import { DEFAULT_SETTINGS, engageSettings } from "./store.ts";
 
 const id = (time: number) => (BigInt(time) << 22n).toString();

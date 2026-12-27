@@ -24,7 +24,14 @@ export function useSettings<K extends keyof Settings>(key: K) {
 }
 
 /** A page's own views, kept in the address: what it holds, and how it is set up. */
-export function Tabs({ tabs }: { tabs: { value: string; label: string; count?: number }[] }) {
+export function Tabs({
+  tabs,
+  keepOpen = false,
+}: {
+  tabs: { value: string; label: string; count?: number }[];
+  /** What is open in the first tab stays open while you look at another. */
+  keepOpen?: boolean;
+}) {
   const { query } = useLocation();
   const current = query.tab ?? tabs[0]?.value;
   return (
@@ -35,7 +42,9 @@ export function Tabs({ tabs }: { tabs: { value: string; label: string; count?: n
           type="button"
           role="tab"
           aria-selected={tab.value === current}
-          onClick={() => setQuery({ tab: index ? tab.value : null, id: null })}
+          onClick={() =>
+            setQuery({ tab: index ? tab.value : null, ...(keepOpen ? {} : { id: null }) })
+          }
           className={cx(
             "-mb-px flex h-10 items-center gap-1.5 border-b-2 border-transparent text-soft hover:text-ink max-md:h-11",
             tab.value === current && "border-accent font-medium text-ink",

@@ -2,6 +2,7 @@ import { and, desc, eq, gt, inArray, lt, ne, or, sql } from "drizzle-orm";
 import type {
   ActivityItem,
   Connections,
+  EngageKind,
   Engagement,
   EngageSettings,
   FillSession,
@@ -13,6 +14,7 @@ import type {
   Run,
   Settings,
   Snapshot,
+  Target,
   TaskName,
   TaskState,
 } from "../core/types.ts";
@@ -200,6 +202,14 @@ const IDLE: TaskState = { last: null, next: null, running: false, message: null,
 
 const DAY = 86_400_000;
 
+const MOST_CONVERSATIONS = 60;
+/** Nobody answers in a conversation that ended long ago, so an old one is not offered any more. */
+const freshOnes = (targets: Target[], maxAgeDays: number, now = Date.now()) =>
+  targets.filter(
+    ({ postedAt }) =>
+      !postedAt || Date.parse(postedAt) > now - Math.max(30, maxAgeDays) * 86_400_000,
+  );
+
 type Table = typeof t.posts | typeof t.engagements;
 
 /**
@@ -340,6 +350,16 @@ export class Store {
 
   saveEngagement(item: Engagement) {
     return this.saveRow(t.engagements, { ...item, updatedAt: Date.now() });
+  }
+
+  async conversations(kind: EngageKind): Promise<Target[]> {
+    const saved = (await this.getMeta<Target[]>(`conversations:${kind}`)) ?? [];
+    const { maxAgeDays } = (await this.settings()).engage[kind];
+    return freshOnes(saved, maxAgeDays);
+  }
+
+  saveConversations(kind: EngageKind, targets: Target[]) {
+    return this.setMeta(`conversations:${kind}`, targets.slice(0, MOST_CONVERSATIONS));
   }
 
   async engagementsWith(...statuses: Engagement["status"][]): Promise<Engagement[]> {
@@ -572,7 +592,18 @@ export class Store {
 
   async snapshot(): Promise<Snapshot> {
     const { db } = this;
-    const [settings, posts, engagements, jobs, runs, connections, ssi, people] = await Promise.all([
+    const [
+      settings,
+      posts,
+      engagements,
+      jobs,
+      runs,
+      connections,
+      ssi,
+      people,
+      savedPosts,
+      savedArticles,
+    ] = await Promise.all([
       this.settings(),
       db.select().from(t.posts).orderBy(desc(t.posts.createdAt)).limit(120),
       db.select().from(t.engagements).orderBy(desc(t.engagements.createdAt)).limit(80),
@@ -592,11 +623,14 @@ export class Store {
       this.connections(),
       this.ssi(),
       this.peopleList(),
+      this.conversations("post"),
+      this.conversations("article"),
     ]);
     return {
       settings,
       posts: posts.map((row) => row.data),
       engagements: engagements.map((row) => row.data),
+      conversations: { post: savedPosts, article: savedArticles },
       jobs: jobs.map((row) => row.data),
       runs: runs.map((row) => row.data),
       tasks: this.tasks(),

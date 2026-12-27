@@ -363,8 +363,8 @@ export function Inbox() {
                       to={href("/jobs", {
                         id: job.id,
                         ...(job.status === "sent" || job.status === "applied"
-                          ? { view: "applied" }
-                          : {}),
+                          ? { view: job.stage ? "ongoing" : "applied" }
+                          : { view: "review" }),
                       })}
                       label={`${reply ? "Reply" : reminder?.due?.why === "accepted" ? "Connection accepted" : "Reminder"} · ${job.company}`}
                       icon={reply ? <MailOpen /> : <BellRing />}

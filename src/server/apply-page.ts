@@ -1,7 +1,7 @@
 import { buttonKind, formAddress } from "../core/fill.ts";
 import { formIn } from "../core/tags.ts";
 import type { Job } from "../core/types.ts";
-import { applyEmails, extractEmails, htmlToText } from "./jobs.ts";
+import { applyEmails, askedEmails, htmlToText } from "./jobs.ts";
 import { TaskError } from "./errors.ts";
 
 /** What the page a posting links to says about applying, read without opening a browser. */
@@ -28,30 +28,17 @@ const MOST = 4_000_000;
 /** Words that turn an address into the way to apply. */
 const ASKS =
   /\b(apply|aplicar|applications?\b|candidat|inscri|inscrev|interessad|interested|cvs?\b|resumes?\b|r[eé]sum[eé]|curr[ií]cul|postul|hoja de vida)/i;
-/** "Trouble applying? Write to …" is for something else. */
-const HELP =
-  /\b(questions?|trouble|unable|problems?|issues?|problemas?|dificuldades?)\b|\bd[uú]vidas?\b/i;
-
 /** The addresses a page asks applications to be sent to, and the line that asks. */
 export function emailsToApply(
   text: string,
   links: { href: string; label: string }[] = [],
 ): { emails: string[]; how: string | null } {
-  const allowed = new Set(applyEmails(text));
-  const emails = new Set<string>();
-  let how: string | null = null;
-  const lines = text.split("\n").map((line) => line.trim()).filter(Boolean); // prettier-ignore
-  for (const [index, line] of lines.entries())
-    for (const email of extractEmails(line)) {
-      if (!allowed.has(email)) continue;
-      const at = line.toLowerCase().indexOf(email);
-      const near = at < 0 ? line : line.slice(Math.max(0, at - 200), at + email.length + 80);
-      // "How to apply" is often a heading over the address.
-      const said = line.length < 90 ? `${lines[index - 1] ?? ""}\n${near}` : near;
-      if (!ASKS.test(said.replaceAll(email, " ")) || HELP.test(near)) continue;
-      emails.add(email);
-      how ??= near.replace(/^[^\p{L}\p{N}]+/u, "").slice(0, 200);
-    }
+  const asked = askedEmails(text);
+  const emails = new Set(asked.map(({ email }) => email));
+  const how = asked[0]?.said
+    .replace(/^[^\p{L}\p{N}]+/u, "")
+    .trim()
+    .slice(0, 200);
   for (const { href, label } of links) {
     if (!/^mailto:/i.test(href)) continue;
     const to = decoded(href.slice(7)).replace(/[?&]/g, " ");
@@ -59,7 +46,7 @@ export function emailsToApply(
       if (ASKS.test(label) || ASKS.test(to.replaceAll(email, " "))) emails.add(email);
   }
   const [first] = emails;
-  return { emails: [...emails], how: how ?? (first ? `Email ${first}` : null) };
+  return { emails: [...emails], how: how || (first ? `Email ${first}` : null) };
 }
 
 const decoded = (text: string) => {

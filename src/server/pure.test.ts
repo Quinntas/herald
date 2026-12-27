@@ -3,7 +3,7 @@ import { fillPrompt, formPrompt } from "./prompts.ts";
 import { DEFAULT_SETTINGS } from "./store.ts";
 import { booleanProblem, linkedinQuery } from "../core/boolean.ts";
 import { mime } from "./google.ts";
-import { applyEmails, extractEmails, htmlToText } from "./jobs.ts";
+import { applyEmails, askedEmails, extractEmails, htmlToText } from "./jobs.ts";
 import { urnFromUrl } from "./linkedin.ts";
 import { scanText } from "./privacy.ts";
 import { nextSlot } from "./tasks.ts";
@@ -176,4 +176,40 @@ test("an application goes only to an address that takes them", () => {
     ["Envie seu currículo para vagas@acme.com.br", ["vagas@acme.com.br"]],
   ] as const)
     expect([text, applyEmails(text)]).toEqual([text, [...emails]]);
+});
+
+test("two sentences without a space between them are no address", () => {
+  for (const [text, emails] of [
+    ["You have run services at scale.We are a small team.", []],
+    ["Curious, and good at it.Work with us", []],
+    ["It is the differentiator of the application.If you want more, see acme.com", []],
+    ["Read more at acme.com or on our page at careers.acme.com", []],
+    ["Write to people@acme.com.We answer everyone.", ["people@acme.com"]],
+    ["Write to people@acme.com.AI use in interviews: none", ["people@acme.com"]],
+    ["Write to ana at acme dot io", ["ana@acme.io"]],
+  ] as const)
+    expect([text, extractEmails(text)]).toEqual([text, [...emails]]);
+});
+
+test("an address counts only when the posting asks for applications there", () => {
+  const asked = (text: string) => askedEmails(text).map(({ email }) => email);
+  for (const text of [
+    "Apply by 22 Dec: ana@acme.com, with the role in the subject.",
+    "Apply on the role page, or email ana@acme.com. We read every note.",
+    "How to apply\nEmail your portfolio to ana@acme.com",
+    "Email ana@acme.com with a link to something you built",
+    "Send three links to ana at acme dot com: GitHub and two projects",
+    "Tem interesse? Mande para ana@acme.com",
+    "We are ten people.\nContact: jobs@acme.com",
+  ])
+    expect([text, asked(text)]).toEqual([text, [expect.stringContaining("@acme.com")]]);
+  for (const text of [
+    "One number to pay, anywhere. Email: hello@acme.com",
+    "Please apply through our careers page.If you are unsure whether a message is legitimate, contact our recruiting team at talent@acme.com",
+    "Offers only originate from an @acme.com address (e.g. jsmith@acme.com). To check one, email careers@acme.com to verify it.",
+    "If you have questions or need an accommodation at any step, email us at careers@acme.com",
+    "If you're a recruiting agency and want to work with us, reach out to recruiting@acme.com",
+    "Any questions, feel free to e-mail me at tim@acme.com",
+  ])
+    expect([text, asked(text)]).toEqual([text, []]);
 });

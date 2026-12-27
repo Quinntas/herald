@@ -11,16 +11,31 @@ export const kindOf = (job: Pick<Job, "source">): OpeningKind =>
 const APPLY_LINK =
   /\b(apply|register|sign up|fill|submit)\b.*(https?:\/\/|www\.|lnkd\.in|\b(link|form|site|website|page|portal)\b)/i;
 
+/** A link beside an address, so there is a form too: "Apply at https://… or write to Ana". */
+const LINK_TOO =
+  /\b(apply|register|sign up|fill|submit)\b.*(https?:\/\/|www\.|lnkd\.in|\b(website|page|portal)\b)/i;
+
+/** Applied to by email and nothing else. */
+const onlyByEmail = (job: Pick<Job, "emails" | "how" | "form" | "applyPage" | "easyApply">) =>
+  job.emails.length > 0 &&
+  (job.applyPage === "email" ||
+    (!job.form && !job.applyPage && !job.easyApply && !LINK_TOO.test(job.how ?? "")));
+
 /**
- * The least work it takes to apply. An address wins, since Herald can write and send that one. A
+ * The least work it takes to apply. An address wins when there is no form to fill in instead,
+ * since Herald can write and send that one. A
  * post that names a link wants its form filled in, even though its author could be messaged. What
  * is left is a job board, where you apply on the site and usually sign in first. A Strider
  * invitation is a form Herald fills in and sends.
  */
 export type ApplyWay = "form" | "email" | "message" | "site";
-export function applyWay(job: Pick<Job, "emails" | "poster" | "how" | "strider">): ApplyWay {
+export function applyWay(
+  job: Pick<Job, "emails" | "poster" | "how" | "strider" | "form" | "applyPage" | "easyApply">,
+): ApplyWay {
   if (job.strider) return "form";
-  if (job.emails.length) return "email";
+  if (onlyByEmail(job)) return "email";
+  // An address beside a form: the form is what they work from.
+  if (job.emails.length) return "site";
   if (job.how && APPLY_LINK.test(job.how)) return "site";
   return job.poster ? "message" : "site";
 }
@@ -58,6 +73,14 @@ export const hasNews = (job: Pick<Job, "reminder" | "replies">) =>
   Boolean(job.reminder?.due) ||
   Boolean(job.replies?.some((reply) => !reply.seen && reply.kind !== "received"));
 
+/** You applied, and there is an answer: a receipt, a question, an interview, or the end of it. */
+export const isOngoing = (job: Pick<Job, "status" | "stage">) =>
+  (job.status === "sent" || job.status === "applied") && Boolean(job.stage);
+
+/** The last thing they wrote. A receipt says less than anything that came before it. */
+export const lastReply = ({ replies = [] }: Pick<Job, "replies">) =>
+  replies.findLast((reply) => reply.kind !== "received") ?? replies.at(-1);
+
 export const SORTS = {
   suggested: "Suggested",
   score: "Best score",
@@ -70,6 +93,12 @@ export type JobSort = keyof typeof SORTS;
 const newest = (a: Job, b: Job) => (b.postedAt ?? b.foundAt) - (a.postedAt ?? a.foundAt);
 /** Jobs nobody scored yet go last. */
 const best = (a: Job, b: Job) => (b.score ?? -1) - (a.score ?? -1);
+
+/** The ones with something new first, then as they were last heard of. */
+export const byLastReply = (a: Job, b: Job) => {
+  const at = (job: Job) => job.replies?.at(-1)?.at ?? job.sentAt ?? 0;
+  return Number(hasNews(b)) - Number(hasNews(a)) || at(b) - at(a);
+};
 
 /** Ready-to-send first, then the best matches, with a lead for the ones with someone to write to. */
 const rank = (job: Job) =>

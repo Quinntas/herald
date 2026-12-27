@@ -17,8 +17,22 @@ export interface RawField {
   value: string[];
   limit: number | null;
   autocomplete: string;
-  /** How it is answered: typed in, picked from a native list, clicked, or searched. */
-  how: "type" | "select" | "click" | "search" | "file";
+  /** The element's own id, which outlives its being drawn again. */
+  id: string;
+  /** The named part of the form it is in, such as "Work Experience 2". */
+  section: string;
+  /** That part is one of several alike. */
+  entry: boolean;
+  /** A date in a box for each part: which part each box takes. */
+  parts: ("day" | "month" | "year")[];
+  /** A list that looks things up only once Enter is pressed. */
+  enter: boolean;
+  /**
+   * How it is answered: typed in, picked from a native list, clicked, searched, typed part by part,
+   * picked one after the other into a box that keeps them all, or by pressing a button of the page
+   * that takes an entry away or adds one.
+   */
+  how: "type" | "select" | "click" | "search" | "file" | "parts" | "pick" | "press";
   /** A list that is typed in to find an option, and not only opened. */
   typed: boolean;
   /** The page marks it as wrong. */
@@ -146,7 +160,79 @@ export function readForm(stamp: string): RawForm {
   const isControl = (item: Element) =>
     isList(item) ||
     (!frames(item) &&
-      item.matches("input:not([type=hidden]),select,textarea,[role=radio],[role=checkbox]"));
+      item.matches(
+        "input:not([type=hidden]),select,textarea,[role=radio],[role=checkbox],[role=spinbutton]",
+      ));
+
+  /** The box around a search that keeps what is picked, each as a tag that can be taken out. */
+  const TAGS = '[role=listbox][aria-label*="selected" i]';
+  const tagBox = (item: Element): Element | null => {
+    if (!(item instanceof HTMLInputElement) || /^(hidden|checkbox|radio|file)$/.test(item.type))
+      return null;
+    const box = item.closest('[data-automation-id="multiSelectContainer"],[class*="is-multi" i]');
+    if (box) return box;
+    let up = parentOf(item);
+    for (let step = 0; up && step < 5; step += 1, up = parentOf(up)) {
+      if ([...up.querySelectorAll("input,select,textarea")].some((it) => it !== item && visible(it))) return null; // prettier-ignore
+      if (up.querySelector(TAGS)) return up;
+    }
+    return null;
+  };
+  const tagsIn = (box: Element) => {
+    const some = [...box.querySelectorAll('[class*="multiValue" i],[class*="multi-value" i]')];
+    const found = some.length ? some : [...box.querySelectorAll(`${TAGS} [role=option]`)];
+    return found.filter((tag) => !found.some((other) => other !== tag && other.contains(tag)));
+  };
+  /** The page's own guesses say so, and lose the note once you keep them. */
+  const tagText = (tag: Element) =>
+    squeeze(wordsOf(tag) || tag.textContent)
+      .replace(/\s*\((suggested|sugerid[oa])\)$/i, "")
+      .replace(/\s*[×✕✖]$/, "");
+
+  /** Which part of a date a box takes, from what it is called. */
+  const partOf = (item: Element): RawField["parts"][number] | null => {
+    const name = `${item.getAttribute("aria-label") ?? ""} ${item.getAttribute("aria-valuetext") ?? ""}`;
+    if (/\b(month|m[eê]s|mes|mm)\b/i.test(name)) return "month";
+    if (/\b(day|dia|d[ií]a|dd)\b/i.test(name)) return "day";
+    return /\b(year|ano|a[nñ]o|yyyy|aaaa)\b/i.test(name) ? "year" : null;
+  };
+  /** The boxes a date is typed in, part by part, when an element is one of them. */
+  const dateOf = (item: Element): { box: Element; boxes: Element[] } | null => {
+    if (item.getAttribute("role") !== "spinbutton" || !partOf(item)) return null;
+    let found: { box: Element; boxes: Element[] } | null = null;
+    let up = parentOf(item);
+    for (let step = 0; up && step < 6; step += 1, up = parentOf(up)) {
+      const boxes = everything(up).filter((it) => it.getAttribute("role") === "spinbutton");
+      const parts = boxes.map(partOf);
+      if (parts.includes(null) || new Set(parts).size !== parts.length) break;
+      if (!found || boxes.length > found.boxes.length) found = { box: up, boxes };
+      if (up.matches("[role=group],fieldset")) break;
+    }
+    return found;
+  };
+
+  // A form can ask the same of each of several things: jobs, schools, languages.
+  const GROUPS = "fieldset,[role=group],[role=region]";
+  const groupName = (group: Element) => {
+    const legend = group.matches("fieldset") ? group.querySelector("legend") : null;
+    const name =
+      byIds(group, "aria-labelledby") ||
+      wordsOf(legend) ||
+      squeeze(group.getAttribute("aria-label"));
+    return name.length > 80 ? "" : name.replace(/[\s*✱:]+$/, "");
+  };
+  /** Parts nobody named, with the name Herald gives them. */
+  const unnamed = new Map<Element, string>();
+  const sectionOf = (item: Element, not = ""): string => {
+    const bare = (text: string) => text.replace(/[\s*✱:]+$/, "").toLowerCase();
+    for (let up = parentOf(item); up; up = parentOf(up)) {
+      const name = unnamed.get(up) ?? (up.matches(GROUPS) ? groupName(up) : "");
+      if (name && bare(name) !== bare(not) && !/current value|yyyy|aaaa/i.test(name)) return name;
+    }
+    return "";
+  };
+  const isEntry = (section: string) =>
+    /[\s#]\d+$/.test(section) && !/^(step|part|section|page|etapa|passo|parte|p[aá]gina)\b/i.test(section); // prettier-ignore
 
   /** The nearest words around a control that belong to no other control. */
   const nearby = (items: Element[], skip: string[] = []): string => {
@@ -227,6 +313,8 @@ export function readForm(stamp: string): RawForm {
       [parentOf(item), parentOf(parentOf(item) ?? item)].some((up) => up && visible(up)));
 
   const fields: RawField[] = [];
+  /** Where each of `fields` is on the page. */
+  const places: Element[] = [];
   const used = new Set<Element>();
   const add = (item: Element, field: Partial<RawField> & Pick<RawField, "type" | "how">) => {
     let label = field.label ?? labelFor(item);
@@ -235,6 +323,8 @@ export function readForm(stamp: string): RawForm {
       for (const name of field.value ?? []) label = squeeze(label.replace(name, " "));
     if (!label) return;
     const limit = (item as Box).maxLength;
+    const section = sectionOf(item, label);
+    places.push(item);
     fields.push({
       ref: field.ref ?? mark([item]),
       label: label.slice(0, 600),
@@ -246,8 +336,71 @@ export function readForm(stamp: string): RawForm {
       autocomplete: item.getAttribute("autocomplete") ?? "",
       typed: false,
       invalid: wrong(item),
+      id: item.id.slice(0, 200),
+      section,
+      entry: isEntry(section),
+      parts: [],
+      enter: false,
       ...field,
     });
+  };
+  /** A date's name is around its boxes, which are themselves called "Month" and "Year". */
+  const addDate = ({ box, boxes }: { box: Element; boxes: Element[] }) => {
+    for (const item of boxes) used.add(item);
+    const parts = boxes.flatMap((item) => partOf(item) ?? []);
+    if (!parts.includes("year") || (parts.includes("day") && !parts.includes("month"))) return;
+    if (!visible(box) && !boxes.some(visible)) return;
+    let label = "";
+    for (let up: Element | null = box; up && !label; up = parentOf(up)) {
+      if (everything(up).some((it) => isControl(it) && !boxes.includes(it) && visible(it))) break;
+      const name = up.matches(GROUPS)
+        ? wordsOf(up.querySelector("legend")) || groupName(up)
+        : wordsOf(up.querySelector("label"));
+      if (!/current value|yyyy|aaaa/i.test(name)) label = name;
+    }
+    label ||= nearby(boxes)
+      .replace(/\b(mm|dd|yyyy|aaaa|\d{1,4})\b|\//gi, " ")
+      .trim();
+    if (!label) return;
+    const first = boxes[0] as Element;
+    const held = (part: RawField["parts"][number], size: number) => {
+      const item = boxes[parts.indexOf(part)];
+      const text = item && ((item as Box).value || item.getAttribute("aria-valuenow"));
+      return text && Number(text) > 0 ? String(Number(text)).padStart(size, "0") : "";
+    };
+    const now = [
+      held("year", 4),
+      ...(parts.includes("month") ? [held("month", 2)] : []),
+      ...(parts.includes("day") ? [held("day", 2)] : []),
+    ];
+    const ref = mark(boxes, true);
+    add(first, {
+      ref,
+      type: parts.includes("day") ? "date" : parts.includes("month") ? "month" : "number",
+      how: "parts",
+      label,
+      hint: parts.length === 1 ? "A year, such as 2021" : "",
+      required: boxes.some((item) => needed(item, "")) || REQUIRED.test(label),
+      value: now.every(Boolean) ? [now.join("-")] : [],
+      invalid: boxes.some(wrong),
+      limit: null,
+      parts,
+    });
+  };
+  /** Files a page took are often shown by name beside the box, which is empty again. */
+  const attachedTo = (item: Element): string[] => {
+    let names: string[] = [];
+    let up = parentOf(item);
+    for (let step = 0; up && step < 5; step += 1, up = parentOf(up)) {
+      const inside = everything(up);
+      if (inside.some((it) => it !== item && isControl(it) && visible(it))) break;
+      names = inside
+        .filter((it) => !it.childElementCount && visible(it))
+        .map((it) => squeeze(it.textContent))
+        .filter((text) => text.length < 200 && /^[^,;:]*[\p{L}\p{N})\]_-]\.(pdf|docx?|odt|rtf|txt)$/iu.test(text)); // prettier-ignore
+      if (names.length) break;
+    }
+    return [...new Set(names)];
   };
   /** Several boxes or buttons that answer one question. */
   const addGroup = (items: Element[], type: "choice" | "many") => {
@@ -268,7 +421,7 @@ export function readForm(stamp: string): RawForm {
       invalid: items.some(wrong),
     });
   };
-  const TYPES: Record<string, FillType> = { email: "email", tel: "tel", url: "url", number: "number", date: "date", password: "password" }; // prettier-ignore
+  const TYPES: Record<string, FillType> = { email: "email", tel: "tel", url: "url", number: "number", date: "date", month: "month", password: "password" }; // prettier-ignore
 
   for (const item of scope) {
     if (used.has(item) || (item as Box).disabled) continue;
@@ -288,6 +441,29 @@ export function readForm(stamp: string): RawForm {
     const role = item.getAttribute("role");
     const input = item instanceof HTMLInputElement ? item : null;
     const kind = input?.type ?? "";
+    const date = dateOf(item);
+    if (date) {
+      addDate(date);
+      continue;
+    }
+    const keeps = tagBox(item);
+    if (keeps) {
+      used.add(item);
+      if (!visible(keeps)) continue;
+      const tags = tagsIn(keeps);
+      const ref = mark([item]);
+      tags.forEach((tag, index) => tag.setAttribute("data-herald-tag", `${ref}.${index}`));
+      add(item, {
+        ref,
+        type: "many",
+        how: "pick",
+        hint: "",
+        typed: true,
+        value: tags.map(tagText).filter(Boolean),
+        enter: item.getAttribute("enterkeyhint") === "search",
+      });
+      continue;
+    }
     if (kind === "radio" || role === "radio") {
       if (!reachable(item)) continue;
       const box = item.closest("[role=radiogroup],fieldset");
@@ -306,20 +482,39 @@ export function readForm(stamp: string): RawForm {
     if (kind === "checkbox" || role === "checkbox" || role === "switch") {
       if (!reachable(item)) continue;
       const box = item.closest("fieldset,[role=group]");
+      // Around questions of other kinds as well, a frame is a part of the form and no question.
+      const mixed =
+        box &&
+        everything(box).some(
+          (other) => isControl(other) && !/^(checkbox|file)$/.test((other as Box).type ?? "") && visible(other), // prettier-ignore
+        );
       const boxes = scope.filter(
         (other) =>
           (other as Box).type === "checkbox" &&
           reachable(other) &&
-          ((input?.name && (other as Box).name === input.name) ||
-            (box && other.closest("fieldset,[role=group]") === box)),
+          (other === item ||
+            (input?.name && (other as Box).name === input.name) ||
+            (box && !mixed && other.closest("fieldset,[role=group]") === box)),
       );
-      if (boxes.length > 1) addGroup(boxes, "many");
+      // The same words again are the same question about something else, not another option.
+      const words = new Set(boxes.map(optionOf));
+      if (boxes.length > 1 && words.size > 1) addGroup(boxes, "many");
       else add(item, { type: "check", how: "click", value: on(item) ? ["yes"] : [] });
       continue;
     }
     if (kind === "file") {
-      if (reachable(item))
-        add(item, { type: "file", how: "file", value: [...(input?.files ?? [])].map((it) => it.name) }); // prettier-ignore
+      if (!reachable(item)) continue;
+      const box = item.closest(GROUPS);
+      const alone = box && everything(box).filter(isControl).length === 1 ? box : null;
+      const own = [...(input?.files ?? [])].map((it) => it.name);
+      add(item, {
+        type: "file",
+        how: "file",
+        value: own.length ? own : attachedTo(item),
+        ...(alone && [...alone.querySelectorAll("label,legend")].some((it) => REQUIRED.test(wordsOf(it))) // prettier-ignore
+          ? { required: true }
+          : {}),
+      });
       continue;
     }
     if (isList(item)) {
@@ -396,6 +591,82 @@ export function readForm(stamp: string): RawForm {
     }
   }
 
+  // Parts alike that nobody named or numbered: boxes side by side that ask the same things.
+  const labelsIn = (block: Element) =>
+    new Set(fields.flatMap((field, index) => (block.contains(places[index] ?? null) ? [field.label] : []))); // prettier-ignore
+  fields.forEach((field, index) => {
+    const twin = fields.findIndex((other, at) => at > index && !other.entry && other.label === field.label && other.type === field.type && other.section === field.section); // prettier-ignore
+    if (field.entry || twin < 0) return;
+    const [one, other] = [places[index], places[twin]];
+    let block = one as Element;
+    let up = parentOf(block);
+    while (up && !up.contains(other as Element)) [block, up] = [up, parentOf(up)];
+    if (!up || unnamed.has(block)) return;
+    const asked = labelsIn(block);
+    const alike = [...up.children].filter((it) => {
+      const same = [...labelsIn(it)].filter((label) => asked.has(label)).length;
+      return it.tagName === block.tagName && same > 1 && same * 2 >= asked.size;
+    });
+    if (alike.length < 2) return;
+    const heading = (some: ParentNode, before?: Element) =>
+      [...some.querySelectorAll("h1,h2,h3,h4,h5,h6,legend")]
+        .filter(
+          (it) =>
+            !before ||
+            (it.compareDocumentPosition(before) & 4 && !alike.some((box) => box.contains(it))),
+        ) // prettier-ignore
+        .map(wordsOf)
+        .filter((text) => text && text.length < 60)
+        .at(before ? -1 : 0);
+    const list = heading(up, block) ?? (parentOf(up) && heading(parentOf(up) as Element, block)) ?? "Entry"; // prettier-ignore
+    alike.forEach((box, at) => {
+      const own = heading(box);
+      unnamed.set(box, own && isEntry(own) ? own : `${list} ${at + 1}`);
+    });
+  });
+  if (unnamed.size)
+    fields.forEach((field, index) => {
+      field.section = sectionOf(places[index] as Element, field.label);
+      field.entry = isEntry(field.section);
+    });
+
+  // The buttons that take one of them away, or add one, are answers too: they change what is asked.
+  const REMOVE = /^(delete|remove|excluir|remover|apagar|eliminar)\b/i;
+  const ADD = /^\+?\s*(add|adicionar|incluir|agregar|a[nñ]adir)\b(?!.*\b(file|cv|resume|letter|photo|attachment|arquivo|anexo|curr[ií]culo)\b)/i; // prettier-ignore
+  if (fields.length)
+    for (const item of scope) {
+      if (used.has(item) || !item.matches("button,[role=button]") || !visible(item)) continue;
+      if ((item as HTMLButtonElement).disabled) continue;
+      const label = squeeze(item.textContent || item.getAttribute("aria-label"));
+      if (label.length > 40) continue;
+      const section = sectionOf(item);
+      const list = section || [...unnamed.values()].at(-1)?.replace(/\s*\d+$/, "") || "";
+      const taken = (type: FillType, name: string) =>
+        fields.some((field) => field.type === type && field.section === name);
+      if (REMOVE.test(label) && isEntry(section) && !taken("entry", section)) {
+        used.add(item);
+        add(item, {
+          type: "entry",
+          how: "press",
+          label: "Keep this entry",
+          required: false,
+          options: ["keep", "remove"],
+        });
+      } else if (ADD.test(label) && list && !isEntry(list) && !taken("add", list)) {
+        used.add(item);
+        add(item, {
+          type: "add",
+          how: "press",
+          label: "How many more to add",
+          section: list,
+          required: false,
+        });
+      }
+    }
+  const order = new Map(scope.map((item, index) => [item, index]));
+  const at = (field: RawField) => order.get(places[fields.indexOf(field)] as Element) ?? 0;
+  const inOrder = [...fields].sort((a, b) => at(a) - at(b));
+
   const buttons: RawForm["buttons"] = [];
   for (const item of scope) {
     if (used.has(item) || !visible(item)) continue;
@@ -418,7 +689,7 @@ export function readForm(stamp: string): RawForm {
 
   const shown = (over ?? document.body) as HTMLElement | null;
   return {
-    fields,
+    fields: inOrder,
     buttons: buttons.slice(0, 60),
     text: (shown?.innerText ?? "").slice(0, 20_000),
     alerts: scope
@@ -463,7 +734,9 @@ export function readRows({ ref, mark }: { ref: string; mark: boolean }): string[
     );
   };
   const ROWS = 'li,a,button,[role=option],[role=menuitem],[class*="item" i],[class*="option" i],[class*="result" i],[class*="suggestion" i]'; // prettier-ignore
-  const rows = all.filter((item) => item.matches(ROWS));
+  // What was picked before stays in the box, and is not on offer.
+  const TAKEN = '[role=listbox][aria-label*="selected" i],[class*="multiValue" i],[class*="multi-value" i]'; // prettier-ignore
+  const rows = all.filter((item) => item.matches(ROWS) && !item.closest(TAKEN));
   if (mark) {
     memory.heraldRows = new WeakSet(rows.filter(visible));
     return [];

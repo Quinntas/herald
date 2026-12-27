@@ -1,13 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import {
   applyWay,
+  byLastReply,
   companiesOf,
   companyKey,
   compareJobs,
+  isOngoing,
   kindOf,
+  lastReply,
   type JobSort,
 } from "./openings.ts";
-import type { Job, Poster } from "./types.ts";
+import type { Job, JobReply, Poster, ReplyKind } from "./types.ts";
 
 const poster: Poster = { name: "Ana Souza", headline: "", url: "", degree: 2 };
 const job = (over: Partial<Job>) =>
@@ -30,8 +33,15 @@ describe("how you apply", () => {
     expect(kindOf({ source: "hn" })).toBe("listing");
   });
 
-  test("an address wins over everything else", () => {
+  test("an address wins when there is no form as well", () => {
     const emails = ["jobs@acme.io"];
+    const form = { name: "Lever", url: "https://jobs.lever.co/acme/1" };
+    expect(applyWay({ emails, form })).toBe("site");
+    expect(applyWay({ emails, applyPage: "form" })).toBe("site");
+    expect(applyWay({ emails, easyApply: true })).toBe("site");
+    expect(applyWay({ emails, how: "Apply at https://acme.io/jobs or email Ana" })).toBe("site");
+    // The page was read, and takes applications by email.
+    expect(applyWay({ emails, form, applyPage: "email" })).toBe("email");
     expect(applyWay({ emails, poster, how: "Email your CV or message Ana" })).toBe("email");
     expect(applyWay({ emails })).toBe("email");
   });
@@ -62,6 +72,21 @@ describe("how you apply", () => {
     ])
       expect(applyWay({ emails: [], poster, how })).toBe("site");
   });
+});
+
+test("ongoing are the ones you applied to and heard from, the latest first", () => {
+  const reply = (at: number, kind: ReplyKind, seen = true) =>
+    ({ at, kind, seen, summary: `${kind} ${at}` }) as JobReply;
+  const jobs = [
+    job({ id: "silent", status: "applied" }),
+    job({ id: "open", status: "drafted", stage: "reply" }),
+    job({ id: "old", status: "sent", stage: "rejected", replies: [reply(1, "rejected")] }),
+    job({ id: "late", status: "applied", stage: "received", replies: [reply(9, "received")] }),
+    job({ id: "news", status: "sent", stage: "test", replies: [reply(5, "test", false), reply(6, "received")] }), // prettier-ignore
+  ];
+  const ongoing = jobs.filter(isOngoing).sort(byLastReply);
+  expect(ongoing.map(({ id }) => id)).toEqual(["news", "late", "old"]);
+  expect(ongoing.map((it) => lastReply(it)?.summary)).toEqual(["test 5", "received 9", "rejected 1"]); // prettier-ignore
 });
 
 test("one company is one choice, however its name is written", () => {

@@ -8,6 +8,10 @@ import { htmlToText } from "./jobs.ts";
 
 export const CV_DIR = join(DATA_DIR, "cvs");
 
+/** What a CV is called for others: without the number that keeps it apart from the rest here. */
+export const cvFileName = (cv: Pick<Cv, "file">) =>
+  cv.file.replace(/^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}-/i, "");
+
 /** One file out of a zip, which is all a Word document is. Null when it is not there. */
 function unzip(bytes: Uint8Array, name: string): string | null {
   const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);

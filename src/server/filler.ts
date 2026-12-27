@@ -10,8 +10,11 @@ import {
   fitValue,
   isAbout,
   isEmpty,
+  isMoot,
   isPersonal,
   isSecret,
+  listOf,
+  nameOf,
   optionFor,
   plainLabel,
   queriesFor,
@@ -19,6 +22,7 @@ import {
   SAYS_CLOSED,
   SAYS_SENT,
   savedAnswer,
+  tagFor,
 } from "../core/fill.ts";
 import { questionKey } from "../core/form.ts";
 import type {
@@ -30,7 +34,7 @@ import type {
   Settings,
 } from "../core/types.ts";
 import { emailsToApply, type ApplyPage } from "./apply-page.ts";
-import { CV_DIR, cvText } from "./cv.ts";
+import { CV_DIR, cvFileName, cvText } from "./cv.ts";
 import { readForm, readRows, type RawField, type RawForm } from "./form-page.ts";
 import type { Llm } from "./llm.ts";
 import { scanText } from "./privacy.ts";
@@ -48,7 +52,10 @@ import { fitText, MOST_ANSWERS, TaskError, type Tasks } from "./tasks.ts";
 export interface FillerDeps {
   store: Store;
   llm: Llm;
-  tasks: Pick<Tasks, "setJobStatus" | "jobByEmail" | "draftApplication" | "recentWork">;
+  tasks: Pick<
+    Tasks,
+    "setJobStatus" | "jobByEmail" | "draftApplication" | "recentWork" | "findWork"
+  >;
   /** Opens the window the form is filled in. */
   open: () => Promise<BrowserContext>;
   cvFolder?: string;
@@ -120,31 +127,51 @@ const errorText = (error: unknown) =>
 const digits = (text: string) => text.replace(/\D/g, "");
 const asList = (value: FillValue) =>
   value === null ? [] : typeof value === "string" ? [value] : value;
-const kindOf = ({ label, type }: Pick<RawField, "label" | "type">) => `${type}|${label}`;
+const kindOf = ({ label, type, section }: Pick<RawField, "label" | "type" | "section">) =>
+  `${type}|${section}|${label}`;
+/** A CV by its name, whatever a website or Drive put around it: "CV.docx.pdf" is "CV.pdf". */
+const sameFile = (one: string, other: string) => {
+  const bare = (file: string) =>
+    cvFileName({ file })
+      .replace(/(\.(pdf|docx?|odt|rtf|txt))+$/i, "")
+      .toLowerCase();
+  return bare(one) === bare(other);
+};
+/** Changes what the form asks, and is no question of its own. */
+const isPart = ({ type }: Pick<FillField, "type">) => type === "entry" || type === "add";
+/** Answers the website put in by reading a CV, which it does badly enough to go over them. */
+const isGuess = (field: FillField) =>
+  field.from === "page" && !field.personal && (field.entry || (field.type === "many" && field.search)); // prettier-ignore
+/** A text about what you did. What one job was is told by the CV alone. */
+const tellsOfWork = (field: FillField) => !field.entry && canRedraft(field);
+/** This many questions about one list are asked by themselves, beside the rest. */
+const OWN_ASK = 12;
 
-/** The field's place on the page as it is now: the same element, or else one asking the same. */
-function placeOf(field: FillField, spots: Spot[]): number {
+/**
+ * Where each field is now, and what the page has besides. The same element comes first, by Herald's
+ * mark and then by the page's own name for it, since some pages draw a box again once it is filled
+ * in. What asks the same in the same part of the form comes last.
+ */
+function match(fields: FillField[], view: Pick<View, "spots">) {
+  const left = [...view.spots];
+  const places: (Spot | undefined)[] = fields.map(() => undefined);
   const label = (spot: Spot) => plainLabel(spot.label);
   const kin = (one: string, other: string) =>
     one.startsWith(other.slice(0, 16)) || other.startsWith(one.slice(0, 16));
-  const same = spots.findIndex(
-    (spot) =>
-      spot.key === field.key &&
-      spot.type === field.type &&
-      // One box can be used again for the next question.
-      (field.type === "file" || kin(label(spot), field.label)),
-  );
-  return same >= 0
-    ? same
-    : spots.findIndex((spot) => label(spot) === field.label && spot.type === field.type);
-}
-/** Where each field is now, and what the page has besides. */
-function match(fields: FillField[], view: View) {
-  const left = [...view.spots];
-  const places = fields.map((field) => {
-    const at = placeOf(field, left);
-    return at < 0 ? undefined : left.splice(at, 1)[0];
-  });
+  // One box can be used again for the next question.
+  const alike = (field: FillField, spot: Spot) =>
+    field.type === "file" || kin(label(spot), field.label);
+  for (const is of [
+    (field: FillField, spot: Spot) => spot.key === field.key && alike(field, spot),
+    (field: FillField, spot: Spot) => Boolean(field.id) && spot.id === field.id && alike(field, spot), // prettier-ignore
+    (field: FillField, spot: Spot) => label(spot) === field.label && spot.section === field.section,
+    (field: FillField, spot: Spot) => label(spot) === field.label && !field.entry && !spot.entry && !isPart(field), // prettier-ignore
+  ])
+    fields.forEach((field, index) => {
+      if (places[index]) return;
+      const at = left.findIndex((spot) => spot.type === field.type && is(field, spot));
+      if (at >= 0) places[index] = left.splice(at, 1)[0];
+    });
   return { places, left };
 }
 const shapeOf = (view: View) =>
@@ -176,8 +203,8 @@ const withYours = (
   fields: FillField[],
   values: Record<string, FillValue>,
   drafted: Map<string, Draft>,
-) =>
-  fields.map((field): FillField => {
+) => {
+  const changed = fields.map((field): FillField => {
     const given = values[field.key];
     if (given === undefined) return field;
     const value = isEmpty(given, field.type) && field.type !== "check" ? null : given;
@@ -189,9 +216,12 @@ const withYours = (
       from: value === null ? null : (draft?.from ?? "you"),
       basis: draft?.why ?? "",
       warning: draft?.warning ?? null,
+      note: null,
       problem: fillProblem(field, value),
     };
   });
+  return changed.map((field) => (isMoot(field, changed) ? { ...field, problem: null } : field));
+};
 
 export class Filler {
   state: FillSession | null = null;
@@ -203,6 +233,8 @@ export class Filler {
   private history: Promise<ActivityItem[]> = Promise.resolve([]);
   /** Made-up answers that were on your screen when you approved the form. */
   private readonly seen = new Set<string>();
+  /** Questions of an entry whose box offered no list, so the next entry's is not tried again. */
+  private readonly plain = new Set<string>();
   /** A button that sends was pressed. */
   private sent = false;
   /** Something is being typed into a list to see what it offers. */
@@ -280,9 +312,9 @@ export class Filler {
     const state = this.at(step);
     if (state.phase === "answers") {
       const open = withYours(state.fields, values, this.drafted).find(
-        (field) => fillProblem(field, field.value) !== null,
+        (field, _, all) => !isMoot(field, all) && fillProblem(field, field.value) !== null,
       );
-      if (open) throw new TaskError(`${open.label}: ${fillProblem(open, open.value)}`);
+      if (open) throw new TaskError(`${nameOf(open)}: ${fillProblem(open, open.value)}`);
       this.update({ auto: true, paused: null });
       await this.fill(step, values).catch((error: unknown) => {
         this.update({ auto: false });
@@ -324,6 +356,7 @@ export class Filler {
     this.about = "";
     this.drafted.clear();
     this.seen.clear();
+    this.plain.clear();
     this.sent = false;
     const { fill } = await this.deps.store.settings();
     this.state = {
@@ -487,6 +520,15 @@ export class Filler {
     await this.close();
   }
 
+  /** You are not going on with it: the job leaves your list, where it can be brought back. */
+  async giveUp() {
+    const { state } = this;
+    if (!state) throw new TaskError("No form is open");
+    if (!state.jobId) throw new TaskError("This form belongs to no job in your list");
+    await this.deps.tasks.setJobStatus(state.jobId, "dismissed");
+    await this.close();
+  }
+
   private async markApplied() {
     const { state } = this;
     if (!state) throw new TaskError("No form is open");
@@ -614,15 +656,24 @@ export class Filler {
 
   /** The lists that only show their options once opened. Opening one changes nothing. */
   private async openLists(spots: Spot[]) {
+    // Every language has the same levels: one look does for all.
+    const known = new Map<string, string[]>();
     for (const spot of spots
       .filter((it) => it.how === "search" && !it.options.length)
-      .slice(0, 12)) {
+      .slice(0, 40)) {
+      const same = spot.entry && !spot.typed ? `${listOf(spot.section)}|${spot.label}` : "";
+      const seen = known.get(same);
+      if (seen) {
+        spot.options = seen;
+        continue;
+      }
       const list = spot.frame.locator(`[data-herald="${spot.ref}"]`);
       try {
         await this.rows(spot, true);
         await list.click({ timeout: 2500 });
         await Bun.sleep(350);
         spot.options = await this.rows(spot);
+        if (same && spot.options.length) known.set(same, spot.options);
         await this.leaveList(spot);
       } catch {
         // Left as a list to type in.
@@ -649,10 +700,18 @@ export class Filler {
   }
 
   /** Types in a list and waits for what it offers, which often comes from a server. */
-  private async offered(spot: Spot, text: string, fits: (rows: string[]) => boolean, most = 12) {
+  private async offered(
+    spot: Spot,
+    text: string,
+    fits: (rows: string[]) => boolean,
+    most = 12,
+    /** Whether it is settled without a list, looked at now and then while none shows. */
+    settled?: () => Promise<boolean>,
+  ) {
     const item = spot.frame.locator(`[data-herald="${spot.ref}"]`);
     await item.fill("", { timeout: 5000 });
     await item.pressSequentially(text, { delay: 25 });
+    if (spot.enter) await item.press("Enter");
     let rows: string[] = [];
     let calm = 0;
     for (let wait = 0; wait < most; wait += 1) {
@@ -661,7 +720,8 @@ export class Filler {
       calm = now.length && JSON.stringify(now) === JSON.stringify(rows) ? calm + 1 : 0;
       rows = now;
       // What was there before the last letter goes away a moment later.
-      if ((rows.length && fits(rows) && calm >= 1) || calm >= 5) break;
+      if (settled && !rows.length && wait % 3 === 2 && (await settled())) break;
+      if ((rows.length && fits(rows) && calm >= 1) || calm >= (spot.enter ? 8 : 5)) break;
     }
     return rows;
   }
@@ -701,7 +761,11 @@ export class Filler {
       await this.rows(spot, true);
       await item.click({ timeout: 5000 });
       try {
-        return (await this.offered(spot, text.trim(), () => false)).slice(0, 50);
+        const rows = await this.offered(spot, text.trim(), () => false, spot.enter ? 20 : 12);
+        if (spot.how !== "pick" || rows.length) return rows.slice(0, 50);
+        // The only one there is goes in by itself. Filling in takes it out again if you do not want it.
+        const now = match([field], await this.view()).places[0];
+        return (now?.value ?? []).filter((tag) => !spot.value.includes(tag));
       } finally {
         await item.fill("").catch(() => {});
         await this.leaveList(spot).catch(() => {});
@@ -781,30 +845,42 @@ export class Filler {
     await this.openLists(view.spots);
     await this.takePicture();
     const settings = await this.deps.store.settings();
-    const left = [...keep];
+    const old = new Map<Spot, FillField>();
+    match(keep, view).places.forEach((spot, index) => {
+      if (spot) old.set(spot, keep[index] as FillField);
+    });
     const labels = view.spots.map((spot) => spot.label);
     const fields = view.spots.map((spot): FillField => {
-      const at = left.findIndex((field) => placeOf(field, [spot]) === 0);
-      const old = at < 0 ? undefined : left.splice(at, 1)[0];
       const field = this.answer(spot, labels, settings, view.lang);
-      const kept = old && !isEmpty(old.value, old.type) ? old : null;
+      const before = old.get(spot);
+      const kept = before && !isEmpty(before.value, before.type) ? before : null;
       return kept
-        ? { ...field, value: kept.value, from: kept.from, basis: kept.basis, warning: kept.warning }
+        ? { ...field, value: kept.value, from: kept.from, basis: kept.basis, warning: kept.warning, note: kept.note } // prettier-ignore
         : field;
     });
-    const open = fields.filter((field) => field.value === null && !field.personal && field.type !== "file"); // prettier-ignore
+    const kept = new Set([...old.keys()].map((spot) => spot.key));
+    const open = fields.filter(
+      (field) =>
+        (field.value === null && !field.personal && field.type !== "file") ||
+        (isGuess(field) && !kept.has(field.key)),
+    );
     if (open.length && this.deps.llm.mode !== "none") {
       this.update({
-        doing: `Answering ${open.length} questions from your ${open.some(canRedraft) ? "CV and your work" : "CV"}`,
+        doing: `Answering ${open.length} questions from your ${open.some(tellsOfWork) ? "CV and your repositories" : "CV"}`,
       });
       await this.askClaude(open, fields, settings).catch((error: unknown) =>
         this.update({ error: `Claude could not answer: ${errorText(error)}` }),
       );
     }
     if (!this.state) return;
+    for (const field of fields)
+      if (isPart(field)) field.value ??= field.type === "entry" ? "keep" : "0";
     this.update({
       step: this.state.step + 1,
-      fields: fields.map((field) => ({ ...field, problem: fillProblem(field, field.value) })),
+      fields: fields.map((field) => ({
+        ...field,
+        problem: isMoot(field, fields) ? null : fillProblem(field, field.value),
+      })),
       buttons: this.buttons(view),
       phase: fields.length ? "answers" : "next",
       email: mail?.emails[0] ?? null,
@@ -816,6 +892,9 @@ export class Filler {
   private answer(spot: Spot, labels: string[], settings: Settings, lang: string): FillField {
     const field: FillField = {
       key: spot.key,
+      id: spot.id,
+      section: spot.section,
+      entry: spot.entry,
       label: plainLabel(spot.label),
       hint: spot.hint,
       type: spot.type,
@@ -830,9 +909,17 @@ export class Filler {
       warning: null,
       filled: null,
       problem: null,
+      note: null,
     };
-    if (field.type === "password") return field;
+    if (field.type === "password" || isPart(field)) return field;
     if (field.type === "file") {
+      const held = settings.cvs.find((it) =>
+        spot.value.some((name) => sameFile(name, cvFileName(it))),
+      );
+      if (held) return { ...field, value: held.id, from: "page" };
+      // What is attached is not one of yours that Herald knows, so it is left as it is.
+      if (spot.value.length)
+        return { ...field, required: false, hint: `Attached already: ${spot.value.join(", ")}` };
       const portuguese = /^pt/i.test(lang);
       const cv = settings.cvs.find((it) => it.lang === (portuguese ? "pt" : "en")) ?? settings.cvs[0]; // prettier-ignore
       // "Autofill from resume" would write over the answers.
@@ -842,9 +929,11 @@ export class Filler {
         ? { ...field, value: cv.id, from: "profile" }
         : field;
     }
-    const basic = basicAnswer(spot, labels, settings.profile);
+    // Where a job was is not where you live, and one job's answer is not another's.
+    const basic = spot.entry ? null : basicAnswer(spot, labels, settings.profile);
     if (basic) return { ...field, value: basic, from: "profile" };
-    const saved = isSecret(spot) ? null : savedAnswer(field, settings.strider.answers);
+    const saved =
+      isSecret(spot) || spot.entry ? null : savedAnswer(field, settings.strider.answers);
     if (saved !== null) return { ...field, value: saved, from: "saved" };
     if (spot.value.length) {
       const value = field.type === "many" ? spot.value : (spot.value[0] ?? null);
@@ -853,11 +942,21 @@ export class Filler {
     return field;
   }
 
+  /** Your work on what these questions ask. The answers do without when it takes too long. */
+  private async findWork(...about: Parameters<Tasks["findWork"]>): Promise<ActivityItem[]> {
+    const search = this.deps.tasks.findWork(...about).catch((error: unknown) => {
+      console.error("[herald] work search:", errorText(error));
+      return [];
+    });
+    return Promise.race([search, Bun.sleep(45_000).then(() => [])]);
+  }
+
   /** Has Claude answer the questions given, or write one of them again. */
   private async ask(
     open: FillField[],
     settings: Settings,
     { invent, again }: { invent: boolean; again?: { now: string; note: string } },
+    all: FillField[] = [],
   ) {
     const { store, llm } = this.deps;
     const state = this.state as FillSession;
@@ -867,16 +966,31 @@ export class Filler {
       await Promise.all(settings.cvs.map(async (cv) => ({ lang: cv.lang, text: await cvText(cv) })))
     ).filter((cv) => cv.text);
     // Only a text can tell what you worked on. Facts come from the CV.
-    const history = open.some(canRedraft) ? await Promise.race([this.history, over]) : [];
+    const page = [found?.description, this.about].filter(Boolean).join("\n\n").slice(0, 9000);
+    const job = { title: state.title, company: state.company };
+    const texts = open.filter(tellsOfWork).map(({ label, hint }) => [label, hint, again?.note].filter(Boolean).join("\n")); // prettier-ignore
+    const [history, work] = texts.length
+      ? await Promise.race([Promise.all([this.history, this.findWork(job, page, texts)]), over])
+      : [[], []];
     const asked = llm.ask({
-      ...fillPrompt(
-        settings,
-        cvs,
-        { title: state.title, company: state.company },
-        [found?.description, this.about].filter(Boolean).join("\n\n").slice(0, 9000),
-        open,
-        { history, invent, again },
-      ),
+      ...fillPrompt(settings, cvs, job, page, open, {
+        history,
+        found: work,
+        invent,
+        again,
+        // One more job is only right beside the jobs already there, and a text about one job
+        // needs to know which.
+        beside: all.filter(
+          (field) =>
+            field.entry &&
+            !isPart(field) &&
+            !isEmpty(field.value, field.type) &&
+            !open.some((it) => it.key === field.key) &&
+            open.some((it) =>
+              again ? it.section === field.section : listOf(it.section) === listOf(field.section),
+            ),
+        ),
+      }),
       schema: fillSchema,
       model: settings.llm.model,
       effort: settings.llm.effort,
@@ -898,10 +1012,12 @@ export class Filler {
       throw new TaskError("This one is yours to answer");
     if (this.deps.llm.mode === "none") throw new TaskError("Connect Claude first");
     const settings = await this.deps.store.settings();
-    const { answers } = await this.ask([field], settings, {
-      invent,
-      again: { now: now.trim(), note: note.trim() },
-    });
+    const { answers } = await this.ask(
+      [field],
+      settings,
+      { invent, again: { now: now.trim(), note: note.trim() } },
+      state.fields,
+    );
     const answer = answers.find((item) => item.number === 1);
     const why = fitText(answer?.why.trim() ?? "", 300);
     const read = answer && this.valueOf(answer, field, invent);
@@ -914,7 +1030,12 @@ export class Filler {
 
   /** What an answer comes to in its field. Null when Claude left it to you, or had to. */
   private valueOf(answer: FillAnswer, field: FillField, invent: boolean) {
-    if (answer.invented ? !invent || !canInvent(field) : !answer.known || !answer.source.trim())
+    if (
+      answer.invented
+        ? !invent || !canInvent(field)
+        : // That something is not in the CV rests on no line of it.
+          !answer.known || (!answer.source.trim() && !isPart(field))
+    )
       return null;
     const value = fitValue(
       field,
@@ -940,23 +1061,48 @@ export class Filler {
     const { state } = this;
     if (!state) return;
     const { invent } = state;
-    const result = await this.ask(open, settings, { invent });
+    // A long list, such as eight jobs with eight questions each, is a piece of work by itself.
+    const lists = new Map<string, FillField[]>();
+    for (const field of open) {
+      const list = field.entry || isPart(field) ? listOf(field.section) : "";
+      lists.set(list, [...(lists.get(list) ?? []), field]);
+    }
+    const long = [...lists].flatMap(([list, some]) =>
+      list && some.length > OWN_ASK ? [some] : [],
+    );
+    const rest = open.filter((field) => !long.some((some) => some.includes(field)));
+    const asks = [...(rest.length ? [rest] : []), ...long];
+    const results = await Promise.allSettled(
+      asks.map((some) => this.ask(some, settings, { invent }, all)),
+    );
     if (this.state?.id !== state.id) return;
+    const answered = results.flatMap((result, index) =>
+      result.status === "fulfilled" ? [{ asked: asks[index] ?? [], ...result.value }] : [],
+    );
     this.update({
-      title: state.title || result.role.slice(0, 160),
-      company: state.company || result.company.slice(0, 120),
+      title: state.title || (answered.find((it) => it.role)?.role ?? "").slice(0, 160),
+      company: state.company || (answered.find((it) => it.company)?.company ?? "").slice(0, 120),
     });
-    for (const answer of result.answers) {
-      const field = open[answer.number - 1];
+    for (const { answer, field } of answered.flatMap(({ asked, answers }) =>
+      answers.map((answer) => ({ answer, field: asked[answer.number - 1] })),
+    )) {
       const target = field && all.find((other) => other.key === field.key);
       if (!target) continue;
-      target.basis = fitText(answer.why.trim(), 300);
+      const why = fitText(answer.why.trim(), 300);
       const read = this.valueOf(answer, target, invent);
+      if (target.from === "page" && target.value !== null) {
+        // The website had it right, or Claude cannot tell.
+        if (!read || JSON.stringify(read.value) === JSON.stringify(target.value)) continue;
+        const had = asList(target.value).join(", ").replace(/\s+/g, " ");
+        target.basis = `${why}${target.type === "check" ? "" : ` The page had “${had.length > 80 ? `${had.slice(0, 80)}…` : had}”.`}`; // prettier-ignore
+      } else target.basis = why;
       if (!read) continue;
       target.value = read.value;
       target.from = read.invented ? "invented" : /answered before/i.test(answer.source) ? "saved" : "cv"; // prettier-ignore
       target.warning = await this.givesAway(target, read.value, settings);
     }
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
   }
 
   // ———————————————————————————————————————— steps you approve
@@ -987,14 +1133,14 @@ export class Filler {
     if (state.phase !== "answers") throw new TaskError("There is nothing to fill in here");
     const settings = await this.deps.store.settings();
     // What went wrong the last time it was typed in is no reason not to try again.
-    const fields = withYours(state.fields, values, this.drafted).map((field) => ({
+    const fields = withYours(state.fields, values, this.drafted).map((field, _, all) => ({
       ...field,
-      problem: fillProblem(field, field.value),
+      problem: isMoot(field, all) ? null : fillProblem(field, field.value),
     }));
     const bad = fields.find(
       (field) => field.problem && !isEmpty(field.value, field.type) && field.type !== "password",
     );
-    if (bad) throw new TaskError(`${bad.label}: ${bad.problem}`);
+    if (bad) throw new TaskError(`${nameOf(bad)}: ${bad.problem}`);
     if (
       fields.some(
         (it) =>
@@ -1012,11 +1158,12 @@ export class Filler {
 
   /** Your own short answers are kept for the next form. Identity numbers and promises are not. */
   private async remember(fields: FillField[], settings: Settings) {
-    const yours = fields.flatMap(({ label, hint, type, value, from }) =>
+    const yours = fields.flatMap(({ label, hint, type, value, from, entry }) =>
       from === "you" &&
+      !entry &&
       typeof value === "string" &&
       value.length <= WORTH_KEEPING &&
-      !["file", "password", "check"].includes(type) &&
+      !["file", "password", "check", "entry", "add"].includes(type) &&
       !isSecret({ label, type, hint })
         ? [{ question: label, value }]
         : [],
@@ -1031,37 +1178,139 @@ export class Filler {
     await this.deps.store.saveSettings({ ...fresh, strider: { ...fresh.strider, answers } });
   }
 
-  private async type(fields: FillField[], settings: Settings) {
+  /** Entries that fill the places on the page in order, once some of them are gone. */
+  private renumber(fields: FillField[], spots: Spot[]): FillField[] {
+    const sections = (some: Pick<FillField, "section" | "entry">[], list: string) => [
+      ...new Set(some.filter((it) => it.entry && listOf(it.section) === list).map((it) => it.section)), // prettier-ignore
+    ];
+    return fields.map((field) => {
+      if (!field.entry) return field;
+      const list = listOf(field.section);
+      const [was, is] = [sections(fields, list), sections(spots, list)];
+      const section = was.length === is.length ? (is[was.indexOf(field.section)] ?? field.section) : field.section; // prettier-ignore
+      const spot = spots.find((it) => it.section === section && it.type === field.type && plainLabel(it.label) === field.label); // prettier-ignore
+      return { ...field, section, ...(spot ? { key: spot.key, id: spot.id } : {}) };
+    });
+  }
+
+  /** Presses a button that adds or takes away an entry, and waits until the page shows it. */
+  private async pressPart(field: FillField, done: (view: View) => boolean): Promise<View | null> {
+    const before = await this.view();
+    const spot = match([field], before).places[0];
+    if (!spot) return null;
+    // By their words: a "Delete" drawn again elsewhere on the page is no question about this.
+    const known = new Set(before.presses.map((it) => it.label));
+    await spot.frame.locator(`[data-herald="${spot.ref}"]`).click({ timeout: 5000 });
+    for (let wait = 0; wait < 14; wait += 1) {
+      await Bun.sleep(350);
+      const view = await this.view();
+      if (done(view)) return view;
+      // Some ask whether you are sure.
+      const sure = view.presses.find(
+        (it) => !known.has(it.label) && /^(yes|ok|sim|confirm\w*|((yes|sim), )?(delete|remove|excluir|remover)( (it|this|entry))?)[.!]?$/i.test(it.label), // prettier-ignore
+      );
+      if (!sure) continue;
+      known.add(sure.label);
+      await sure.frame.locator(`[data-herald="${sure.ref}"]`).click({ timeout: 3000 }).catch(() => {}); // prettier-ignore
+    }
+    return null;
+  }
+
+  /** Takes the entries away that are not to stay, then adds the empty ones you want. */
+  private async arrange(fields: FillField[], failed: Map<string, string>): Promise<FillField[]> {
+    const count = ({ spots }: View, list: string) =>
+      new Set(spots.filter((it) => it.entry && listOf(it.section) === list).map((it) => it.section))
+        .size;
+    let all = fields;
+    // From the last up, so the numbers of those still to go stay the same.
+    const going = fields.filter((it) => it.type === "entry" && it.value === "remove").reverse();
+    for (const { section } of going) {
+      const field = all.find((it) => it.type === "entry" && it.section === section);
+      if (!field) continue;
+      this.update({ doing: `Removing ${section}` });
+      const list = listOf(section);
+      const had = count(await this.view(), list);
+      const view = await this.pressPart(field, (now) => count(now, list) < had).catch(() => null);
+      if (view)
+        all = this.renumber(all.filter((it) => !it.entry || it.section !== section), view.spots); // prettier-ignore
+      else failed.set(field.key, "Could not be removed. Do it in the window");
+    }
+    for (const field of all.filter((it) => it.type === "add" && Number(it.value) > 0)) {
+      this.update({ doing: `Adding to ${field.section}` });
+      let added = 0;
+      for (; added < Number(field.value); added += 1) {
+        const had = (await this.view()).spots.length;
+        const more = await this.pressPart(field, (now) => now.spots.length > had).catch(() => null);
+        if (!more) break;
+      }
+      if (added < Number(field.value))
+        failed.set(field.key, "Could not be added. Do it in the window");
+      // Done once: filled in again, it must not add them twice.
+      field.value = "0";
+      field.from = null;
+      field.basis = "";
+    }
+    return all;
+  }
+
+  private async type(given: FillField[], settings: Settings) {
     const window = this.mustWindow();
-    const spots = await this.sameSpots(fields, settings);
-    if (!spots) {
-      await this.look(fields);
+    if (!(await this.sameSpots(given, settings))) {
+      await this.look(given);
       this.update({ error: "The form changed since you looked at it. Check it again" });
       return;
     }
     const failed = new Map<string, string>();
+    const parts = given.some(
+      (it) => it.type === "entry" || (it.type === "add" && it.value !== "0"),
+    );
+    const fields = parts ? await this.arrange(given, failed) : given;
+    let { places } = match(fields, await this.view());
+    const again = async () => ({ places } = match(fields, await this.view()));
     const offers = new Map<string, string[]>();
     // Files first: some sites read the CV and write over what was typed before it.
-    const order = fields.flatMap((field, index) => {
-      const spot = spots[index];
-      return spot ? [{ field, spot }] : [];
-    });
+    const order = fields.flatMap((field, index) =>
+      places[index] && !isPart(field) && !isMoot(field, fields) ? [{ field, index }] : [],
+    );
     order.sort((a, b) => Number(b.field.type === "file") - Number(a.field.type === "file"));
     let uploading = order.some(({ field }) => field.type === "file" && field.value);
     let done = 0;
-    for (const { field, spot } of order) {
+    for (const { field, index } of order) {
       if (uploading && field.type !== "file") {
         uploading = false;
         await Bun.sleep(2000);
       }
       if (field.type === "password") continue;
-      const wanted = asList(field.value);
+      let spot = places[index];
+      if (!spot) continue;
+      // Some pages draw a box again after the one before it was filled in.
+      const { frame, ref, how } = spot;
+      const there = `[data-herald="${ref}${how === "parts" || (how === "click" && field.type !== "check") ? ".0" : ""}"]`; // prettier-ignore
+      if (
+        !(await frame
+          .locator(there)
+          .count()
+          .catch(() => 0))
+      ) {
+        await again();
+        spot = places[index];
+        if (!spot) continue;
+      }
+      const wanted = field.type === "check" && field.value === "no" ? [] : asList(field.value);
       if (JSON.stringify(wanted) === JSON.stringify(spot.value)) continue;
       if (!wanted.length && !spot.value.length) continue;
-      this.update({ doing: `Filling in ${field.label.slice(0, 60)}` });
+      // Attached once is enough: many pages would keep both.
+      if (field.type === "file" && spot.value.length && this.holds(field, spot, settings, ""))
+        continue;
+      this.update({ doing: `Filling in ${nameOf(field).slice(0, 80)}` });
       try {
         // The page's own words for it, which is what it will show from now on.
         const row = await this.put(spot, field, settings);
+        // A box ticked can take the next question away: "I currently work here".
+        if (field.type === "check" && field.entry) {
+          await Bun.sleep(300);
+          await again();
+        }
         if (row) {
           if (this.seen.has(JSON.stringify(field.value))) this.seen.add(JSON.stringify(row));
           field.value = row;
@@ -1097,12 +1346,16 @@ export class Filler {
   }
 
   private attached(field: FillField, text: string, settings: Settings) {
-    const file = field.type === "file" && settings.cvs.find((cv) => cv.id === field.value)?.file;
-    return Boolean(file && text.includes(file));
+    const cv = field.type === "file" && settings.cvs.find((it) => it.id === field.value);
+    return Boolean(cv && text.includes(cvFileName(cv)));
   }
 
   /** Puts one answer on the page. Says which option was pressed when the page named it its way. */
-  private async put(spot: Spot, field: FillField, settings: Settings): Promise<string | void> {
+  private async put(
+    spot: Spot,
+    field: FillField,
+    settings: Settings,
+  ): Promise<string | string[] | void> {
     const { frame, ref } = spot;
     const item = frame.locator(`[data-herald="${ref}"]`);
     const wanted = asList(field.value);
@@ -1110,9 +1363,21 @@ export class Filler {
     switch (spot.how) {
       case "file": {
         const cv = settings.cvs.find((it) => it.id === text);
-        await item.setInputFiles(cv ? join(this.deps.cvFolder ?? CV_DIR, cv.file) : []);
+        if (cv) {
+          const name = cvFileName(cv);
+          const file = Bun.file(join(this.deps.cvFolder ?? CV_DIR, cv.file));
+          const buffer = Buffer.from(await file.arrayBuffer());
+          await item.setInputFiles({ name, mimeType: Bun.file(name).type, buffer });
+        } else if (await item.evaluate((it) => (it as HTMLInputElement).files?.length))
+          await item.setInputFiles([]);
         return;
       }
+      case "parts":
+        return this.typeParts(spot, text);
+      case "pick":
+        return this.pick(spot, field, wanted);
+      case "press":
+        return;
       case "select":
         await item.selectOption(
           wanted.map((label) => ({ label })),
@@ -1154,6 +1419,89 @@ export class Filler {
     }
   }
 
+  /** Types a date into its boxes, one for the month and one for the year. */
+  private async typeParts({ frame, ref, parts }: Spot, text: string) {
+    const [year = "", month = "", day = ""] = text.split("-");
+    for (const [index, part] of parts.entries()) {
+      const box = frame.locator(`[data-herald="${ref}.${index}"]`);
+      const digit = { year, month, day }[part];
+      const holds = () =>
+        box.evaluate((it) => Number((it as HTMLInputElement).value || it.getAttribute("aria-valuenow"))); // prettier-ignore
+      await box.focus({ timeout: 5000 });
+      await box.press("Backspace");
+      if (!digit) continue;
+      await box.pressSequentially(digit, { delay: 40 });
+      if ((await holds()) !== Number(digit))
+        await box.fill(digit, { timeout: 2000 }).catch(() => {});
+    }
+    await frame.locator(`[data-herald="${ref}.${parts.length - 1}"]`).blur().catch(() => {}); // prettier-ignore
+  }
+
+  /** Makes a box that keeps several picks hold these: takes out the others and looks up the rest. */
+  private async pick(first: Spot, field: FillField, wanted: string[]): Promise<string[]> {
+    // Some pages draw the whole box again with each pick, so it is found anew every time.
+    const box = async () => {
+      const spot = match([field], await this.view()).places[0] ?? first;
+      return { spot, item: spot.frame.locator(`[data-herald="${spot.ref}"]`) };
+    };
+    const takeOut = async (stay: string[]) => {
+      for (let most = 60; most > 0; most -= 1) {
+        const { spot } = await box();
+        const index = spot.value.findLastIndex((tag) => !stay.includes(tag));
+        if (index < 0) return;
+        const tag = spot.frame.locator(`[data-herald-tag="${spot.ref}.${index}"]`);
+        const cross = tag.locator('[data-automation-id="DELETE_charm"],[aria-label*="remove" i],[class*="remove" i],[class*="delete" i],button'); // prettier-ignore
+        if (await cross.count()) await cross.first().click({ timeout: 3000 });
+        else {
+          await tag.click({ timeout: 3000 });
+          await tag.press("Delete", { timeout: 2000 });
+        }
+        await Bun.sleep(150);
+      }
+    };
+    const held = [...new Set(wanted.flatMap((text) => tagFor(first.value, text) ?? []))];
+    await takeOut(held);
+    const missing: string[] = [];
+    let offered: string[] = [];
+    for (const text of wanted) {
+      if (tagFor(held, text)) continue;
+      let found: string | null = null;
+      for (const query of queriesFor(text).slice(0, 2)) {
+        const { spot, item } = await box();
+        await this.rows(spot, true);
+        await item.click({ timeout: 5000 });
+        const rows = await this.offered(
+          spot,
+          query,
+          (some) => tagFor(some, text) !== null,
+          14,
+          async () => (await box()).spot.value.some((tag) => !held.includes(tag)),
+        );
+        const row = tagFor(rows, text);
+        if (row) {
+          found = await this.pressRow(spot, rows, row);
+          await Bun.sleep(250);
+          break;
+        }
+        if (rows.length) offered = rows;
+        // The only one there is goes in by itself.
+        const tags = (await box()).spot.value.filter((tag) => !held.includes(tag));
+        found = tagFor(tags, text);
+        if (found) break;
+      }
+      if (found) held.push(found);
+      else missing.push(text);
+    }
+    const { spot, item } = await box();
+    await item.fill("", { timeout: 2000 }).catch(() => {});
+    await this.leaveList(spot).catch(() => {});
+    // Also what went in by itself and is not what was meant.
+    await takeOut(held);
+    if (missing.length && !held.length) throw new NotListed(offered.slice(0, 30));
+    field.note = missing.length ? `Not in the page's list: ${missing.join(", ")}` : null;
+    return held;
+  }
+
   /**
    * Types a text in. Some boxes that look plain then offer a list and keep only what is picked
    * from it, so what turns up is looked at before going on.
@@ -1161,7 +1509,14 @@ export class Filler {
   private async typeIn(spot: Spot, field: FillField, text: string): Promise<string | void> {
     const item = spot.frame.locator(`[data-herald="${spot.ref}"]`);
     const place = PLACE.test(field.label);
-    const plain = field.type !== "text" || !text || text.length > 120 || /\n/.test(text);
+    // What offered nothing for one job offers nothing for the next.
+    const same = field.entry ? `${listOf(field.section)}|${field.label}` : "";
+    const plain =
+      field.type !== "text" ||
+      !text ||
+      text.length > 120 ||
+      /\n/.test(text) ||
+      this.plain.has(same);
     try {
       if (plain) return await item.fill(text, { timeout: 5000 });
       await this.rows(spot, true);
@@ -1173,6 +1528,7 @@ export class Filler {
           // A list of places wants one of its own. Nothing offered at all is a plain box after all.
           await this.leaveList(spot).catch(() => {});
           if (!(error instanceof NotListed) || error.offered.length) throw error;
+          if (same) this.plain.add(same);
           return await item.fill(text, { timeout: 5000 });
         }
       }
@@ -1181,6 +1537,7 @@ export class Filler {
         const rows = await this.offered(spot, text, (some) => rowFor(some, text) !== null, 4);
         const row = rowFor(rows, text);
         if (row) return await this.pressRow(spot, rows, row);
+        if (same && !rows.length) this.plain.add(same);
         return await item.fill(text, { timeout: 5000 });
       }
       await item.fill(text, { timeout: 5000 });
@@ -1197,12 +1554,16 @@ export class Filler {
     if (this.attached(field, text, settings)) return true;
     if (!spot) return false;
     const now = spot.value;
-    if (field.type === "file")
-      return now.includes(settings.cvs.find((cv) => cv.id === field.value)?.file ?? "");
+    if (field.type === "file") {
+      const cv = settings.cvs.find((it) => it.id === field.value);
+      return Boolean(cv && now.some((name) => sameFile(name, cvFileName(cv))));
+    }
     const wanted = asList(field.value);
     if (field.type === "check") return (now[0] === "yes") === (wanted[0] === "yes");
     if (field.type === "tel")
       return digits(now[0] ?? "").endsWith(digits(wanted[0] ?? "").slice(-8));
+    if (spot.how === "pick")
+      return now.length === wanted.length && wanted.every((tag) => tagFor(now, tag) !== null);
     if (field.type === "many")
       return now.length === wanted.length && wanted.every((option) => now.includes(option));
     const plain = (value = "") => questionKey(value);
@@ -1245,6 +1606,11 @@ export class Filler {
     const checked = fields.map((field, index) => {
       const spot = places[index];
       const key = spot?.key ?? field.key;
+      if (isPart(field) || isMoot(field, fields))
+        return {
+          field: { ...field, key, filled: null, problem: failed.get(field.key) ?? null },
+          there: spot !== undefined,
+        };
       const rows = offers.get(field.key);
       // You choose among what the page offered for it, and it is typed in again.
       if (spot && rows)
@@ -1254,7 +1620,12 @@ export class Filler {
         };
       if (!spot && !(field.type === "file" && field.value))
         return { field: { ...field, filled: null }, there: false };
-      if (field.type !== "password" && isEmpty(field.value, field.type) && spot?.value.length)
+      if (
+        !["password", "file"].includes(field.type) &&
+        isEmpty(field.value, field.type) &&
+        spot?.value.length
+      )
+        // prettier-ignore
         return {
           field: {
             ...field,
@@ -1277,7 +1648,8 @@ export class Filler {
               : "The page did not keep it. Do it in the window"));
       return { field: { ...field, key, filled, problem }, there: true };
     });
-    const gone = checked.flatMap(({ field, there }) => (there ? [] : [field.label]));
+    // One answer in an entry often takes another question of it away, which is as it should be.
+    const gone = checked.flatMap(({ field, there }) => (there || field.entry ? [] : [field.label]));
     await this.takePicture();
     if (left.length) {
       // An answer can bring up more questions.
@@ -1323,7 +1695,7 @@ export class Filler {
         if (changed.length) {
           await this.check(state.fields, new Map(), window);
           throw new TaskError(
-            `Not sent: ${changed.map((field) => field.label).join(", ")} changed on the page since you looked. Check, then press again`,
+            `Not sent: ${changed.map(nameOf).join(", ")} changed on the page since you looked. Check, then press again`,
           );
         }
       }
@@ -1349,15 +1721,14 @@ export class Filler {
       const same = window.page === page && JSON.stringify(next.spots.map(kindOf)) === JSON.stringify(view.spots.map(kindOf)); // prettier-ignore
       if (same && next.spots.length) {
         // Still here: either it wants something changed, or it is slow. The answers stay.
-        const wrong = new Set(next.spots.filter((spot) => spot.invalid).map((spot) => spot.label));
+        const at = (it: Pick<FillField, "section" | "label">) => `${it.section}|${plainLabel(it.label)}`; // prettier-ignore
+        const wrong = new Set(next.spots.filter((spot) => spot.invalid).map(at));
         await this.check(state.fields, new Map(), window);
         if (wrong.size && this.state)
           this.update({
             phase: "answers",
             fields: this.state.fields.map((field) =>
-              [...wrong].some((it) => plainLabel(it) === field.label)
-                ? { ...field, problem: "The page does not accept this" }
-                : field,
+              wrong.has(at(field)) ? { ...field, problem: "The page does not accept this" } : field,
             ),
           });
         return;

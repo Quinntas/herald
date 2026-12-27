@@ -527,10 +527,10 @@ function Palette({
     needle.length >= 2
       ? snapshot.jobs
           .filter(
-            (job) =>
-              job.status !== "dismissed" &&
-              `${job.title} ${job.company}`.toLowerCase().includes(needle),
+            // The ones you took off the list are found too: this is the way back to them.
+            (job) => `${job.title} ${job.company}`.toLowerCase().includes(needle),
           )
+          .sort((a, b) => Number(a.status === "dismissed") - Number(b.status === "dismissed"))
           .slice(0, 5)
       : [];
   const posts =
@@ -579,6 +579,7 @@ function Palette({
                 <Briefcase />
                 <span className="truncate">
                   {job.title} · {job.company}
+                  {job.status === "dismissed" && " (off your list)"}
                 </span>
               </Command.Item>
             ))}

@@ -12,14 +12,14 @@ import { t3Threads } from "./t3.ts";
 
 const DAY = 86_400_000;
 
-async function run(cmd: string[], cwd?: string): Promise<string> {
+export async function run(cmd: string[], cwd?: string): Promise<string> {
   const child = Bun.spawn(cmd, { cwd, stdout: "pipe", stderr: "pipe" });
   const [out, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
   if (code !== 0) throw new Error(`${cmd.slice(0, 3).join(" ")} failed (${code})`);
   return out;
 }
 
-const clip = (text: string, max: number) =>
+export const clip = (text: string, max: number) =>
   text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
 
 function githubBase(remote: string): string | null {
@@ -28,10 +28,16 @@ function githubBase(remote: string): string | null {
 }
 
 /** Commits that say nothing about the work: housekeeping, stashes, merges. */
-const NOISE =
+export const NOISE =
   /^(?:wip\b|fixup!|squash!|index on |untracked files on |on [\w./-]+: |initial commit$|first commit$|merge |bump |update readme|chore\(deps\)|\d+(?:\.\d+)+$)/i;
 
-export async function gitActivity(repo: RepoSource, authors: string[], since: number) {
+/** With `terms`, only the commits whose message has one of them. */
+export async function gitActivity(
+  repo: RepoSource,
+  authors: string[],
+  since: number,
+  terms: string[] = [],
+) {
   if (!existsSync(join(repo.path, ".git"))) return [];
   const remote = await run(["git", "-C", repo.path, "remote", "get-url", "origin"]).catch(() => "");
   const base = githubBase(remote);
@@ -47,6 +53,7 @@ export async function gitActivity(repo: RepoSource, authors: string[], since: nu
     "--no-merges",
     `--since=${new Date(since).toISOString()}`,
     ...authors.map((author) => `--author=${author}`),
+    ...(terms.length ? ["-i", "-F", ...terms.map((term) => `--grep=${term}`)] : []),
     "--format=%x1e%H%x1f%aI%x1f%s%x1f%b%x1f",
     "--name-only",
     "-n",

@@ -37,13 +37,37 @@ function read(): Location {
   return { path, query: Object.fromEntries(new URLSearchParams(location.search)) };
 }
 
+/**
+ * What the openings are narrowed to, and the one you had open. It stays when you go to another tab
+ * or page, so a link back to the jobs finds the list as you left it.
+ */
+const KEPT = ["view", "on", "kind", "apply", "company", "tags", "stage", "sort", "q", "id"];
+let openings: Record<string, string> = {};
+const keep = ({ path, query }: Location) => {
+  if (path === "/jobs")
+    openings = Object.fromEntries(Object.entries(query).filter(([key]) => KEPT.includes(key)));
+};
+
+/** An address with what was kept for its page. What the address says itself comes first. */
+export function withKept(url: URL, kept: Record<string, string>, from: Location): URL {
+  if (url.pathname !== "/jobs") return url;
+  const next = new URL(url);
+  // Pressing Jobs beside an open job means the list. From anywhere else, it is still open.
+  const listed = from.path === "/jobs" && !from.query.tab && !url.search;
+  for (const [key, value] of Object.entries(kept))
+    if (!url.searchParams.has(key) && !(listed && key === "id")) next.searchParams.set(key, value);
+  return next;
+}
+
 let current = read();
+keep(current);
 const listeners = new Set<() => void>();
 const positions = new Map<string, number>();
 const scroller = () => document.querySelector<HTMLElement>("#main");
 
 function emit() {
   current = read();
+  keep(current);
   for (const listener of listeners) listener();
 }
 
@@ -62,7 +86,7 @@ export const useLocation = () =>
   );
 
 export function navigate(to: string, options: { replace?: boolean } = {}) {
-  const url = new URL(to, location.href);
+  const url = withKept(new URL(to, location.href), openings, current);
   if (url.href === location.href) return;
   positions.set(location.href, scroller()?.scrollTop ?? 0);
   if (options.replace) history.replaceState(null, "", url);

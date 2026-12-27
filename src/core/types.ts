@@ -136,7 +136,7 @@ export interface Engagement {
   kind: EngageKind;
   status: DraftStatus;
   target: Target;
-  /** Other posts the search turned up, so you can switch without a new search. */
+  /** Other posts the search turned up. Since there are saved conversations, they go there. */
   alternatives: Target[];
   body: string;
   flags: PrivacyFlag[];
@@ -268,6 +268,8 @@ export type FillType =
   | "url"
   | "number"
   | "date"
+  /** A month of a year, YYYY-MM. */
+  | "month"
   /** One of the options: a list, radio buttons, or two buttons. */
   | "choice"
   /** Any number of the options. */
@@ -277,13 +279,23 @@ export type FillType =
   /** The id of one of your CVs. */
   | "file"
   /** Typed by you in the window, never through Herald. */
-  | "password";
+  | "password"
+  /** Whether one entry of a list, such as a job, stays on the form: "keep" or "remove". */
+  | "entry"
+  /** How many more entries a list gets: "0", "1"… */
+  | "add";
 
 export type FillValue = string | string[] | null;
 
 /** One question of an application form on any website. */
 export interface FillField {
   key: string;
+  /** The page's own name for the element, when it has one. */
+  id: string;
+  /** The part of the form it is in, "Work Experience 2", or empty. */
+  section: string;
+  /** The section is one of several alike, so the same question comes up once in each. */
+  entry: boolean;
   label: string;
   hint: string;
   type: FillType;
@@ -304,6 +316,8 @@ export interface FillField {
   /** Whether the page holds the answer now. Null: not typed in yet. */
   filled: boolean | null;
   problem: string | null;
+  /** What the page did not take as it was given, when the rest is fine. */
+  note: string | null;
 }
 
 export interface FillButton {
@@ -745,6 +759,8 @@ export interface Snapshot {
   settings: Settings;
   posts: Post[];
   engagements: Engagement[];
+  /** Conversations searches found that you can still join, best and newest finds first. */
+  conversations: Record<EngageKind, Target[]>;
   jobs: Job[];
   runs: Run[];
   tasks: Record<TaskName, TaskState>;

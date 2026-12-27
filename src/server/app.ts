@@ -6,6 +6,7 @@ import type { SsiHabits, SsiScore } from "../core/ssi.ts";
 import { applyAddress, isShortLink } from "../core/apply.ts";
 import { formAddress } from "../core/fill.ts";
 import { postAddress } from "../core/posts.ts";
+import { applyWay } from "../core/openings.ts";
 import { formIn } from "../core/tags.ts";
 import { REPLY_KINDS, STYLE_NAMES, type Card, type Job, type Settings } from "../core/types.ts";
 import { companyPage, EasyApplyOnly, follow } from "./apply-link.ts";
@@ -105,6 +106,10 @@ const cardSchema: z.ZodType<Card> = z.discriminatedUnion("template", [
 ]);
 
 const style = z.enum(STYLE_NAMES);
+const conversation = z.object({
+  kind: z.enum(["post", "article"]),
+  url: z.string().trim().min(1).max(2000),
+});
 const engageSchema = z.object({
   everyDays: z.number().int().min(1).max(60),
   topics: words,
@@ -655,6 +660,16 @@ export function createApp(options: AppOptions) {
         await tasks.switchTarget(input.id, input.url);
         return ok();
       }
+      case "POST /api/engage/start": {
+        const input = await body(request, conversation);
+        const { id: made } = await tasks.startComment(input.kind, input.url);
+        return json({ ok: true, id: made });
+      }
+      case "POST /api/engage/skip": {
+        const input = await body(request, conversation);
+        await tasks.skipConversation(input.kind, input.url);
+        return ok();
+      }
       case "POST /api/engage/rewrite":
         await tasks.rewriteComment((await body(request, z.object({ id }))).id);
         return ok();
@@ -763,7 +778,7 @@ export function createApp(options: AppOptions) {
         const post = postAddress(address);
         if (post) {
           const { job, description } = await tasks.jobFromPost(post);
-          if (job.emails.length) {
+          if (applyWay(job) === "email") {
             await filler.startEmail(job.url, job);
             return ok();
           }
@@ -860,6 +875,9 @@ export function createApp(options: AppOptions) {
         return ok();
       case "POST /api/fill/applied":
         await filler.finish();
+        return ok();
+      case "POST /api/fill/give-up":
+        await filler.giveUp();
         return ok();
       case "POST /api/fill/close":
         await filler.close();

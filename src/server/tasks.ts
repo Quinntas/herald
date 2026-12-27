@@ -65,6 +65,8 @@ import {
 } from "./hiring.ts";
 import {
   applyEmails,
+  askedEmails,
+  emailsOf,
   extractEmails,
   FETCHERS,
   linkedin as linkedinJobs,
@@ -81,6 +83,7 @@ import type { Llm } from "./llm.ts";
 import { LinkedInBusy, type Listed } from "./pages.ts";
 import { limiter, pool } from "./pool.ts";
 import { scanText } from "./privacy.ts";
+import { knownRepos, searchWork } from "./research.ts";
 import { photoDataUri } from "./profile.ts";
 import {
   applicationsPrompt,
@@ -103,6 +106,8 @@ import {
   restyleSchemaFor,
   rewritePrompt,
   scorePrompt,
+  searchPrompt,
+  searchSchema,
   scoreSchema,
   takeawayPrompt,
   takeawaySchema,
@@ -270,6 +275,18 @@ export interface Deps {
   followLink?: (address: string) => Promise<ApplyPage | null>;
   /** Reads a post on LinkedIn. Other than LinkedIn itself only in tests. */
   readPost?: typeof readDiscussion;
+}
+
+/** One post has several addresses, so how it begins counts too. */
+const sameTarget = (one: Target, other: Target) =>
+  one.url === other.url ||
+  (one.author === other.author &&
+    Boolean(opening(one.excerpt)) &&
+    opening(one.excerpt) === opening(other.excerpt));
+/** A conversation you took off the list. */
+interface Skipped {
+  url: string;
+  text: string;
 }
 
 const targetFrom = (item: Listed, why: string): Target => ({
@@ -630,6 +647,7 @@ export class Tasks {
       if (job.strider) await this.deps.store.saveJob({ ...job, status: "scheduled" });
     await this.tagByRules();
     await this.dropWrongMailboxes();
+    await this.saveAlternatives();
     await this.plan();
     this.timer = setInterval(() => void this.tick(), 30_000);
     setTimeout(() => void this.tick(), 5_000);
@@ -911,6 +929,29 @@ export class Tasks {
       .catch((error: unknown) => console.error("[herald] recent work:", errorText(error)));
     await Promise.race([fresh, Bun.sleep(20_000)]);
     return tellable(await store.activitySince(Date.now() - 90 * DAY));
+  }
+
+  /**
+   * What you did that answers these questions, from all your repositories and pull requests. Claude
+   * says what to look for, and the search itself is git's and GitHub's.
+   */
+  async findWork(
+    job: Pick<Job, "title" | "company">,
+    page: string,
+    questions: string[],
+  ): Promise<ActivityItem[]> {
+    const { store, llm } = this.deps;
+    const settings = await store.settings();
+    const repos = await knownRepos(settings);
+    if (!repos.length && !settings.sources.github) return [];
+    const search = await llm.ask({
+      ...searchPrompt(job, page, questions, repos),
+      schema: searchSchema,
+      model: settings.llm.model,
+      effort: "low",
+      label: "work search",
+    });
+    return searchWork(settings, search, repos, tellable(await store.activitySince(0)));
   }
 
   private async material(
@@ -1289,6 +1330,7 @@ export class Tasks {
       "discarded",
       "sending",
     );
+    const skipped = (await store.getMeta<Skipped[]>(`skipped:${kind}`)) ?? [];
     const learnedKey = `learned:${kind}`;
     const learned = (await store.getMeta<string[]>(learnedKey)) ?? [];
     report(0, "Opening LinkedIn");
@@ -1296,8 +1338,11 @@ export class Tasks {
       discover({
         kind,
         settings: options,
-        skip: new Set(past.map((item) => item.target.url)),
-        skipTexts: new Set(past.map((item) => opening(item.target.excerpt))),
+        skip: new Set([...past.map((item) => item.target), ...skipped].map(({ url }) => url)),
+        skipTexts: new Set([
+          ...past.map((item) => opening(item.target.excerpt)),
+          ...skipped.map(({ text }) => text).filter(Boolean),
+        ]),
         learned,
         // Your feed goes by here too, and the People list picks its posts from it.
         reader: reader && {
@@ -1362,7 +1407,8 @@ export class Tasks {
     if (!picks.size)
       for (const item of shortlist.slice(0, 5)) picks.set(item, "Closest to your topics");
 
-    const targets = [...picks].slice(0, 8).map(([item, why]) => targetFrom(item, why));
+    const targets = [...picks].map(([item, why]) => targetFrom(item, why));
+    await this.keepConversations(kind, targets);
     const target: Target | null = await this.withReader(async (reader) => {
       for (const candidate of targets.slice(0, 4)) {
         report(76, `Reading the comments on ${candidate.author}'s ${kind}`);
@@ -1391,13 +1437,24 @@ export class Tasks {
       20_000,
       this.writeComment(settings, target),
     );
+    const item = await this.saveDraft(kind, target, body, settings);
+    await this.notify(
+      settings,
+      `A comment is ready on ${target.author}'s ${kind}`,
+      `${target.title}\n\n${body}\n\nReview it: ${this.deps.appUrl}/comments/${kind}s?id=${item.id}`,
+    );
+    return `Drafted a comment on ${target.author}'s ${kind}, picked from ${search.found.length} with ${options.minComments}+ comments`;
+  }
+
+  /** A new draft to review. Its conversation is no longer among the saved ones. */
+  private async saveDraft(kind: EngageKind, target: Target, body: string, settings: Settings) {
     const now = Date.now();
     const item: Engagement = {
       id: crypto.randomUUID(),
       kind,
       status: "pending",
       target,
-      alternatives: targets.filter((other) => other.url !== target.url),
+      alternatives: [],
       body,
       flags: scanText(body, settings.privacy.blockedTerms),
       scheduledFor: null,
@@ -1407,13 +1464,73 @@ export class Tasks {
       createdAt: now,
       updatedAt: now,
     };
-    await store.saveEngagement(item);
-    await this.notify(
-      settings,
-      `A comment is ready on ${target.author}'s ${kind}`,
-      `${target.title}\n\n${body}\n\nReview it: ${this.deps.appUrl}/comments/${kind}s?id=${item.id}`,
+    await this.deps.store.saveEngagement(item);
+    await this.dropConversation(kind, target);
+    return item;
+  }
+
+  /** Adds what a search found to the saved conversations, the newest finds first. */
+  private async keepConversations(kind: EngageKind, targets: Target[]) {
+    const { store } = this.deps;
+    const saved = await store.conversations(kind);
+    await store.saveConversations(kind, [
+      ...targets,
+      ...saved.filter((old) => !targets.some((it) => sameTarget(it, old))),
+    ]);
+  }
+
+  private async dropConversation(kind: EngageKind, target: Target) {
+    const { store } = this.deps;
+    const saved = await store.conversations(kind);
+    await store.saveConversations(
+      kind,
+      saved.filter((it) => !sameTarget(it, target)),
     );
-    return `Drafted a comment on ${target.author}'s ${kind}, picked from ${search.found.length} with ${options.minComments}+ comments`;
+  }
+
+  private async mustConversation(kind: EngageKind, url: string): Promise<Target> {
+    const target = (await this.deps.store.conversations(kind)).find((it) => it.url === url);
+    if (!target) throw new TaskError("That conversation is no longer saved");
+    return target;
+  }
+
+  /** Writes a comment for a saved conversation, against the discussion as it is now. No search. */
+  async startComment(kind: EngageKind, url: string): Promise<Engagement> {
+    const target = await this.freshTarget(await this.mustConversation(kind, url));
+    const settings = await this.deps.store.settings();
+    const body = await this.writeComment(settings, target);
+    // Pressed twice, or skipped meanwhile: one conversation gets one comment.
+    await this.mustConversation(kind, url);
+    return this.saveDraft(kind, target, body, settings);
+  }
+
+  /** Takes a saved conversation off the list, and searches do not bring it back. */
+  async skipConversation(kind: EngageKind, url: string) {
+    const { store } = this.deps;
+    const target = await this.mustConversation(kind, url);
+    const skipped = (await store.getMeta<Skipped[]>(`skipped:${kind}`)) ?? [];
+    await store.setMeta(
+      `skipped:${kind}`,
+      [{ url, text: opening(target.excerpt) }, ...skipped].slice(0, 500),
+    );
+    await this.dropConversation(kind, target);
+  }
+
+  /** Once, at the start: conversations earlier searches found, which were lost with their draft. */
+  private async saveAlternatives() {
+    const { store } = this.deps;
+    if (await store.getMeta("conversationsSaved")) return;
+    const past = await store.engagementsWith("pending", "scheduled", "sending", "done", "failed", "discarded"); // prettier-ignore
+    past.sort((a, b) => b.createdAt - a.createdAt);
+    for (const kind of ["post", "article"] as const) {
+      const mine = past.filter((item) => item.kind === kind);
+      const open: Target[] = [];
+      for (const target of mine.flatMap((item) => item.alternatives))
+        if (![...mine.map((item) => item.target), ...open].some((it) => sameTarget(it, target)))
+          open.push(target);
+      await this.keepConversations(kind, open);
+    }
+    await store.setMeta("conversationsSaved", Date.now());
   }
 
   /** Reads LinkedIn through Herald's Firefox when it is signed in, and as a visitor otherwise. */
@@ -1477,18 +1594,17 @@ export class Tasks {
     });
   }
 
-  /** Switches to another post the search found and writes a fresh comment for it. */
+  /** Switches to a saved conversation and writes a fresh comment. The one it had is saved again. */
   async switchTarget(id: string, url: string) {
     const item = await this.mustEngagement(id);
-    const listed = item.alternatives.find((other) => other.url === url);
-    if (!listed) throw new TaskError("That post is not among the alternatives");
-    const target = await this.freshTarget(listed);
+    const target = await this.freshTarget(await this.mustConversation(item.kind, url));
     const settings = await this.deps.store.settings();
     const body = await this.writeComment(settings, target);
+    await this.keepConversations(item.kind, [item.target]);
+    await this.dropConversation(item.kind, target);
     return this.deps.store.saveEngagement({
       ...item,
       target,
-      alternatives: [item.target, ...item.alternatives.filter((other) => other.url !== url)],
       body,
       flags: scanText(body, settings.privacy.blockedTerms),
       status: "pending",
@@ -1814,7 +1930,7 @@ export class Tasks {
     const { settings, checkpoint, errors, progress } = scan;
     // The same role often shows up on several boards. Keep the copy with an email, else the first.
     const byRole = new Map<string, Found>();
-    const hasEmail = (item: Found) => (item.emails ?? applyEmails(item.description)).length > 0;
+    const hasEmail = (item: Found) => emailsOf(item).length > 0;
     for (const found of all) {
       const key = `${found.company}|${found.title}`.toLowerCase().replace(/[^\p{L}\p{N}|]/gu, "");
       const current = byRole.get(key);
@@ -1887,9 +2003,9 @@ export class Tasks {
             const picked = group[result.number - 1];
             if (!picked) continue;
             const { job, found } = picked;
-            const applyTo = extractEmails(result.applyTo ?? "").find(
-              (email) => !wrongMailbox(email, found.description),
-            );
+            // An address counts only when the posting itself has it.
+            const given = applyEmails(found.description);
+            const applyTo = extractEmails(result.applyTo ?? "").find((it) => given.includes(it));
             const emails = applyTo
               ? [applyTo, ...job.emails.filter((email) => email !== applyTo)]
               : job.emails;
@@ -2506,32 +2622,44 @@ export class Tasks {
 
   /**
    * Once, at the start: takes out addresses that never took applications, such as the one for
-   * disability accommodations, and the drafts written to them.
+   * disability accommodations or two sentences read as one, and the drafts written to them.
    */
   private async dropWrongMailboxes() {
     const { store } = this.deps;
-    if (await store.getMeta("mailboxesChecked")) return;
-    const open = (await store.jobsWith("new", "drafted", "failed")).filter(
-      (it) => it.emails.length,
+    if (await store.getMeta("mailboxesAsked")) return;
+    const open = (await store.jobsWith("new", "drafted", "failed", "dismissed")).filter(
+      // What the page behind a posting says about its address was read there.
+      (it) => it.emails.length && !it.applyPage,
     );
     const fixed: Job[] = [];
     for (const { id } of open) {
       const found = await store.job(id);
       if (!found) continue;
       const { job, description } = found;
-      const emails = job.emails.filter((email) => !wrongMailbox(email, description));
+      // Someone hiring gives their address in fewer words than a company does.
+      const right =
+        job.source === "linkedin-posts"
+          ? applyEmails(description)
+          : askedEmails(description).map(({ email }) => email);
+      const text = description.toLowerCase();
+      const emails = job.emails.filter((email) => {
+        const name = email.split("@")[0] ?? "";
+        // One the posting does not have was read somewhere else, and is judged by its name alone.
+        const here = text.includes(email) || text.includes(`${name} at `);
+        return here ? right.includes(email) : !wrongMailbox(email, description);
+      });
       if (emails.length === job.emails.length) continue;
       const stays = !job.email || emails.includes(job.email.to);
       fixed.push({
         ...job,
         emails,
         email: stays ? job.email : null,
-        status: stays || job.message ? job.status : "new",
+        status: stays || job.message || job.status === "dismissed" ? job.status : "new",
         error: stays ? job.error : null,
       });
     }
     await store.saveJobs(fixed);
-    await store.setMeta("mailboxesChecked", Date.now());
+    await store.setMeta("mailboxesAsked", Date.now());
     if (fixed.length) console.log(`[herald] took wrong mailboxes off ${fixed.length} jobs`);
   }
 

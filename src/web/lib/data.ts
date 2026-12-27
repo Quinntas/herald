@@ -109,6 +109,20 @@ export async function act(path: string, body: unknown, done?: string): Promise<b
   }
 }
 
+/** Takes a job off the list. The way back is in the message, and lasts a little longer. */
+export async function hideJob(id: string, path: string, body: object, done: string) {
+  const hidden = await act(path, body);
+  if (hidden)
+    toast(done, {
+      duration: 10_000,
+      action: {
+        label: "Undo",
+        onClick: () => void act("job/status", { id, status: "new" }, "Back in review"),
+      },
+    });
+  return hidden;
+}
+
 /** Copies the text, if there is one, and opens a page in a new tab for you to use it on. */
 export async function copyAndOpen(text: string, url: string) {
   // Copied first: the browser refuses once the new tab has taken over.

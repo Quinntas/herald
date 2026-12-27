@@ -1,6 +1,6 @@
 import type { Job, JobSource, JobTags, Poster, Settings } from "../core/types.ts";
 import { linkedinQuery } from "../core/boolean.ts";
-import { wrongMailbox } from "../core/mailbox.ts";
+import { asksToApply, wrongMailbox } from "../core/mailbox.ts";
 import { offField } from "../core/field.ts";
 import { homeOf, placeOf, reachOf, type Home } from "../core/places.ts";
 import { formIn, SMALL, tagsFrom } from "../core/tags.ts";
@@ -92,12 +92,55 @@ const realDomain = (email: string) => {
   return tld.length === 2 || TLDS.has(tld);
 };
 
-/** The addresses in a posting that take applications. */
+/** The addresses in a text, without the ones for something other than hiring. */
 export const applyEmails = (text: string) =>
   extractEmails(text).filter((email) => !wrongMailbox(email, text));
 
+/** Sentences and lines. The boards lose line breaks, so "at scale.We build" is two as well. */
+const SENTENCES = /\n+|(?<=[.!?])\s+|(?<=[\p{Ll}\d)][.!?])(?=\p{Lu}\p{Ll})/u;
+
+/**
+ * The addresses a posting asks applications to be sent to, each with the words that ask. One that
+ * is only mentioned does not count: most postings with an address are applied to on a website.
+ */
+export function askedEmails(text: string): { email: string; said: string }[] {
+  const asked = new Map<string, string>();
+  let heading = "";
+  for (const sentence of spelledOut(text).split(SENTENCES)) {
+    for (const email of extractEmails(sentence)) {
+      if (asked.has(email) || wrongMailbox(email, text)) continue;
+      const at = sentence.toLowerCase().indexOf(email);
+      const before = sentence.slice(Math.max(0, at - 200), at);
+      const after = sentence.slice(at + email.length, at + email.length + 80);
+      if (asksToApply(email, before, after, heading)) asked.set(email, `${before}${email}${after}`);
+    }
+    if (sentence.trim()) heading = sentence.trim();
+  }
+  return [...asked].map(([email, said]) => ({ email, said }));
+}
+
+/** Where an opening is applied to by email. Hiring posts come with theirs already read. */
+export const emailsOf = (found: Pick<Found, "emails" | "description">) =>
+  found.emails?.length ? found.emails : askedEmails(found.description).map(({ email }) => email);
+
+/** "jobs [at] acme [dot] com" as the address it stands for. */
+const spelledOut = (text: string) =>
+  text.replace(
+    /([A-Za-z0-9._%+-]+)\s*(\[at\]|\(at\)|\{at\}|<at>|\sat\s|\s@\s)\s*([A-Za-z0-9-]+(?:\s*(?:\[dot\]|\(dot\)|\{dot\}|\sdot\s|\.)\s*[A-Za-z0-9-]+)+)/gi,
+    (whole, local: string, at: string, host: string) => {
+      // "More at acme.com" is no address. After a plain "at", the dot is spelled out too.
+      if (/^\s*at\s*$/i.test(at) && !/[[({]dot[\])}]|\sdot\s/i.test(host)) return whole;
+      const domain = host.replace(/\s*(?:\[dot\]|\(dot\)|\{dot\}|\sdot\s)\s*/gi, ".");
+      return `${local}@${domain.replace(/\s+/g, "")}`;
+    },
+  );
+
 /** Finds addresses, including the "jobs [at] acme [dot] com" kind people write to dodge bots. */
-export function extractEmails(text: string): string[] {
+export function extractEmails(posting: string): string[] {
+  // Sentences that lost the space between them: "write to ana@acme.com.We are", "at scale.We are".
+  const text = posting
+    .replace(/(?<=(?:^|\s)[\p{Ll}\d][\w.@+-]*)\.(?=\p{Lu}\p{Ll})/gu, ". ")
+    .replace(/(?<=@[\w-]+(?:\.[a-z]{2,})+)\.(?=\p{Lu})/gu, ". ");
   const found = new Set<string>();
   const add = (value: string) => {
     const email = value.toLowerCase().replace(/[.,;:)\]]+$/, "");
@@ -108,16 +151,8 @@ export function extractEmails(text: string): string[] {
     )
       found.add(email);
   };
-  for (const match of text.matchAll(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g))
+  for (const match of spelledOut(text).matchAll(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g))
     add(match[0]);
-  const obfuscated =
-    /([A-Za-z0-9._%+-]+)\s*(?:\[at\]|\(at\)|\{at\}|<at>|\sat\s|\s@\s)\s*([A-Za-z0-9-]+(?:\s*(?:\[dot\]|\(dot\)|\{dot\}|\sdot\s|\.)\s*[A-Za-z0-9-]+)+)/gi;
-  for (const match of text.matchAll(obfuscated)) {
-    const domain = (match[2] ?? "")
-      .replace(/\s*(?:\[dot\]|\(dot\)|\{dot\}|\sdot\s)\s*/gi, ".")
-      .replace(/\s+/g, "");
-    add(`${match[1]}@${domain}`);
-  }
   return [...found];
 }
 
@@ -1115,7 +1150,7 @@ export function relevance(found: Found, settings: Settings): number {
       if (word.length > 2 && title.includes(word)) score += 3;
   }
   if (/senior|staff|lead|principal|founding/i.test(found.title)) score += 4;
-  if ((found.emails ?? applyEmails(found.description)).length) score += 6;
+  if (emailsOf(found).length) score += 6;
   return score;
 }
 
@@ -1136,7 +1171,6 @@ export function whyNot(
 }
 
 export function toJob(found: Found): Job {
-  const emails = found.emails?.length ? found.emails : applyEmails(found.description);
   return {
     id: `${found.source}:${found.externalId}`,
     source: found.source,
@@ -1146,7 +1180,7 @@ export function toJob(found: Found): Job {
     remote: found.remote,
     url: found.url,
     excerpt: found.description.slice(0, 600),
-    emails,
+    emails: emailsOf(found),
     salary: found.salary,
     postedAt: found.postedAt,
     foundAt: Date.now(),

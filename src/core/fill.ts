@@ -56,8 +56,12 @@ const CV_FACT =
   /\b(years?|anos) (of|with|using|in|working|de|com)\b|\bhow many years\b|\bquantos anos\b|^(your )?(current|most recent|last|previous) (company|employer|(job )?title|role|position)$/i;
 
 /** Whether Claude may make up an answer to this, when you let it. */
-export const canInvent = (field: Pick<FillField, "type" | "label" | "personal">) =>
+export const canInvent = (
+  field: Pick<FillField, "type" | "label" | "personal"> & { entry?: boolean },
+) =>
   !field.personal &&
+  // Your jobs, schools and languages are facts, one and all.
+  !field.entry &&
   ["text", "long", "number", "date", "choice", "many"].includes(field.type) &&
   !NOT_TO_INVENT.test(field.label) &&
   !CV_FACT.test(field.label);
@@ -70,8 +74,7 @@ export function basicAnswer(
   labels: string[],
   { name, contact }: { name: string; contact: Contact },
 ): string | null {
-  if (["choice", "many", "check", "file", "password", "date", "number"].includes(field.type))
-    return null;
+  if (!["text", "long", "email", "tel", "url"].includes(field.type)) return null;
   const label = plainLabel(field.label).toLowerCase();
   const auto = (field.autocomplete ?? "").toLowerCase();
   const [first = "", ...rest] = name.trim().split(/\s+/);
@@ -171,6 +174,24 @@ export function rowFor(rows: string[], text: string): string | null {
   return within.length === 1 ? (within[0] ?? null) : null;
 }
 
+/**
+ * The skill, or other name to add to a list, meant by a text. Pages say what kind of thing it is
+ * in brackets, "Python (Programming Language)", and offer longer names that merely start with it.
+ */
+export function tagFor(tags: string[], text: string): string | null {
+  const bare = (value: string) => same(value.replace(/\([^)]*\)/g, " "));
+  const wanted = same(text);
+  if (!wanted) return null;
+  const exact = tags.find((tag) => same(tag) === wanted);
+  if (exact) return exact;
+  // "Go (Game)" is only Go when the text says as much.
+  const alike = tags.filter((tag) => bare(tag) === (bare(text) || wanted));
+  const kind = alike.filter((tag) => /\((programming|software|framework|language|.*\bdatabase)/i.test(tag)); // prettier-ignore
+  const short = tags.filter((tag) => tag.match(/\(([^)]*)\)/g)?.some((it) => same(it) === wanted));
+  for (const some of [kind, alike, short]) if (some.length === 1) return some[0] ?? null;
+  return kind[0] ?? (alike.length || short.length ? null : rowFor(tags, text));
+}
+
 /** Whether a row starts with, or has in it, the word a text starts with. */
 export const isAbout = (row: string, text: string) => {
   const [first = ""] = same(text).split(" ");
@@ -192,7 +213,9 @@ export function fitValue(
 ): FillValue {
   const text = (values[0] ?? "").trim();
   if (type === "many") {
-    const chosen = values.flatMap((value) => optionFor(options, value) ?? []);
+    const chosen = values.flatMap(
+      (value) => optionFor(options, value) ?? (search && value.trim() ? value.trim() : []),
+    );
     return chosen.length ? [...new Set(chosen)] : null;
   }
   if (!text) return null;
@@ -202,6 +225,14 @@ export function fitValue(
   if (type === "check") return /^(yes|no)$/i.test(text) ? text.toLowerCase() : null;
   if (type === "number") return /^-?\d+([.,]\d+)?$/.test(text) ? text.replace(",", ".") : null;
   if (type === "date") return /^\d{4}-\d{2}-\d{2}$/.test(text) ? text : null;
+  if (type === "month") {
+    const [, year, month] = text.match(/^(\d{4})-(\d{1,2})(?:-\d{2})?$/) ?? [];
+    const [, before, after] = text.match(/^(\d{1,2})\/(\d{4})$/) ?? [];
+    const at = Number(month ?? before);
+    return at >= 1 && at <= 12 ? `${year ?? after}-${String(at).padStart(2, "0")}` : null;
+  }
+  if (type === "entry") return /^(keep|remove)$/i.test(text) ? text.toLowerCase() : null;
+  if (type === "add") return /^\d$/.test(text) ? text : null;
   return text;
 }
 
@@ -228,6 +259,38 @@ export function fillProblem(field: FillField, value: FillValue): string | null {
       : "Not in the right form"
     : null;
 }
+
+const CURRENT = /\b(current(ly)?|present(ly)?|still|atual(mente)?|actual(mente)?)\b/i;
+const END = /^(to|until|end(ed)?|at[eé]|fim|t[eé]rmino|hasta|fin)(?!\p{L})|\bend(ing)? date\b|\bdata (de|do) (fim|t[eé]rmino)\b/iu; // prettier-ignore
+
+/**
+ * Whether other answers settle this question, so nobody has to: its entry is to be removed, or it
+ * asks when a job ended that you still have.
+ */
+export function isMoot(
+  field: FillField,
+  fields: FillField[],
+  valueOf: (field: FillField) => FillValue = (it) => it.value,
+): boolean {
+  if (!field.entry || field.type === "entry") return false;
+  const beside = fields.filter((it) => it.entry && it.section === field.section);
+  return beside.some(
+    (it) =>
+      (it.type === "entry" && valueOf(it) === "remove") ||
+      (it.type === "check" &&
+        valueOf(it) === "yes" &&
+        CURRENT.test(it.label) &&
+        END.test(field.label) &&
+        ["date", "month", "number", "text"].includes(field.type)),
+  );
+}
+
+/** "Work Experience" for "Work Experience 2": the list an entry is one of. */
+export const listOf = (section: string) => section.replace(/[\s#]*\d+$/, "").trim();
+
+/** How a question is called where the same one can come up in several entries. */
+export const nameOf = ({ section, entry, label }: Pick<FillField, "section" | "entry" | "label">) =>
+  entry ? `${section}, ${label}` : label;
 
 const SUBMIT =
   /\bsubmit\b|\bsend\b(?!.*\b(link|code|again)\b)|\bfinish\b|\benviar\b|\bfinalizar\b|\bcomplete application\b/i;
@@ -274,17 +337,18 @@ export function autoStep(
     return sent ? { does: "done" } : stop("The page says it is done. Look at it before you go on");
   if (yours) return stop(yours);
   if (phase === "answers") {
-    const open = fields.filter((field) => fillProblem(field, field.value) ?? field.problem);
-    if (open.length) return stop(`Left to you: ${names(open.map((field) => field.label))}`);
+    const open = fields.filter(
+      (field) => !isMoot(field, fields) && (fillProblem(field, field.value) ?? field.problem),
+    );
+    if (open.length) return stop(`Left to you: ${names(open.map(nameOf))}`);
     const named = fields.filter((field) => field.warning);
-    if (named.length)
-      return stop(`Check what it gives away: ${names(named.map((field) => field.label))}`);
+    if (named.length) return stop(`Check what it gives away: ${names(named.map(nameOf))}`);
     if (unseen.length) return stop(`Claude made these up, so look at them first: ${names(unseen)}`);
     return { does: "fill" };
   }
   if (says) return stop(`The page says: ${says.text}`);
   const undone = fields.filter((field) => field.problem);
-  if (undone.length) return stop(`Not filled in: ${names(undone.map((field) => field.label))}`);
+  if (undone.length) return stop(`Not filled in: ${names(undone.map(nameOf))}`);
   const plain = session.buttons.filter((button) => !ASIDE.test(button.label));
   for (const kind of ["submit", "next", "open"] as const) {
     // Before anything is filled in, a button that sends belongs to something else on the page.

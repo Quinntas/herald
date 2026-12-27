@@ -9,10 +9,11 @@ import {
   Search,
   Trash2,
   Undo2,
+  X,
 } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import type { Engagement, EngageKind, Snapshot, Target } from "@core/types.ts";
-import { act, useSnapshot } from "../lib/data.ts";
+import { act, api, report, useSnapshot } from "../lib/data.ts";
 import { flushAll, useAutoGrow, useDraft } from "../lib/hooks.ts";
 import { Link, setQuery, useLocation } from "../lib/router.tsx";
 import { ApproveDialog, type When } from "../ui/approve.tsx";
@@ -42,6 +43,7 @@ function Comments({ kind }: { kind: EngageKind }) {
   const task = snapshot.tasks[TASK[kind]];
   const options = snapshot.settings.engage[kind];
   const item = open.find((other) => other.id === query.id) ?? open[0];
+  const saved = snapshot.conversations[kind];
   const View = kind === "post" ? Thread : Reading;
   return (
     <Page
@@ -65,6 +67,7 @@ function Comments({ kind }: { kind: EngageKind }) {
       <Tabs
         tabs={[
           { value: "review", label: "To review", count: open.length },
+          { value: "saved", label: "Saved", count: saved.length },
           { value: "posted", label: "Posted", count: done.length },
           { value: "settings", label: "Settings" },
         ]}
@@ -74,6 +77,8 @@ function Comments({ kind }: { kind: EngageKind }) {
         <Config kind={kind} />
       ) : tab === "posted" ? (
         <Posted items={done} kind={kind} />
+      ) : tab === "saved" ? (
+        <SavedList items={saved} kind={kind} />
       ) : (
         <>
           <SignInNotice snapshot={snapshot} />
@@ -98,6 +103,8 @@ function Comments({ kind }: { kind: EngageKind }) {
           )}
           {item ? (
             <View key={item.id} item={item} snapshot={snapshot} />
+          ) : saved.length > 0 && !task.running ? (
+            <SavedList items={saved} kind={kind} />
           ) : (
             <Panel>
               <Empty
@@ -131,6 +138,116 @@ function SignInNotice({ snapshot }: { snapshot: Snapshot }) {
         Set it up
       </Link>
     </div>
+  );
+}
+
+// ———————————————————————————————————————— conversations to join whenever you like
+
+/** What earlier searches found and you have not answered. A comment here needs no new search. */
+function SavedList({ items, kind }: { items: Target[]; kind: EngageKind }) {
+  const [writing, setWriting] = useState<string | null>(null);
+  if (!items.length)
+    return (
+      <Panel>
+        <Empty icon={<MessagesSquare />} title="No conversations saved">
+          Every search keeps the good {kind}s it finds here, for you to answer when you like.
+        </Empty>
+      </Panel>
+    );
+  const write = async (url: string) => {
+    setWriting(url);
+    try {
+      const { id } = await api<{ id: string }>("engage/start", { kind, url });
+      setQuery({ tab: null, id });
+    } catch (error) {
+      report(error);
+    }
+    setWriting(null);
+  };
+  return (
+    <>
+      <p className="mb-4 max-w-[68ch] text-13 text-soft">
+        {items.length} {kind}
+        {items.length === 1 ? "" : "s"} you can answer without a new search. Herald reads the latest
+        comments and writes yours for you to review.
+      </p>
+      <Panel flush>
+        <ul className="divide-y">
+          {items.map((target) => (
+            <li key={target.url} className="px-5 py-4 max-md:px-4">
+              <div className="flex items-start gap-3">
+                <Avatar name={target.author} size={32} />
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-baseline gap-x-2 text-13">
+                    <span className="min-w-0 truncate text-[15px] font-medium">
+                      {target.author}
+                    </span>
+                    <span className="text-faint">
+                      {[age(target), target.comments && plural(target.comments, "comment")]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                  </div>
+                  <p className="mt-1 line-clamp-2 text-13">{target.title}</p>
+                  {target.why && <p className="mt-1 text-13 text-soft">{target.why}</p>}
+                  {writing === target.url ? (
+                    <div className="mt-3">
+                      <WorkProgress
+                        title="Writing your comment"
+                        step="Reading the latest comments, then writing yours"
+                        usual={18_000}
+                      />
+                    </div>
+                  ) : (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        disabled={writing !== null}
+                        onClick={() => void write(target.url)}
+                      >
+                        <MessageSquareText /> Write a comment
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => window.open(target.url, "_blank", "noopener")}
+                      >
+                        <ExternalLink /> Open
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={writing !== null}
+                        onClick={() => void act("engage/skip", { kind, url: target.url })}
+                      >
+                        <X /> Not this one
+                      </Button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </li>
+          ))}
+        </ul>
+      </Panel>
+    </>
+  );
+}
+
+/** How many saved conversations a draft offers beside it. The Saved tab has them all. */
+const BESIDE = 6;
+
+function AllSaved({ count }: { count: number }) {
+  if (count <= BESIDE) return null;
+  return (
+    <button
+      type="button"
+      onClick={() => setQuery({ tab: "saved", id: null })}
+      className="mt-3 text-13 text-accent-ink hover:underline max-md:min-h-11"
+    >
+      All {count} saved
+    </button>
   );
 }
 
@@ -314,6 +431,7 @@ const plural = (count: number, word: string) =>
 
 function Thread({ item, snapshot }: { item: Engagement; snapshot: Snapshot }) {
   const { target } = item;
+  const others = snapshot.conversations[item.kind];
   const comment = useComment(item);
   const [all, setAll] = useState(false);
   const replies = target.discussion ?? [];
@@ -402,11 +520,11 @@ function Thread({ item, snapshot }: { item: Engagement; snapshot: Snapshot }) {
 
         <aside className="min-w-0 space-y-5">
           <Why target={target} />
-          {comment.editable && item.alternatives.length > 0 && (
+          {comment.editable && others.length > 0 && (
             <div>
               <h2 className="mb-2 text-13 font-medium">Other conversations</h2>
               <ul className="space-y-2">
-                {item.alternatives.map((other) => (
+                {others.slice(0, BESIDE).map((other) => (
                   <li key={other.url}>
                     <button
                       type="button"
@@ -429,6 +547,7 @@ function Thread({ item, snapshot }: { item: Engagement; snapshot: Snapshot }) {
                   </li>
                 ))}
               </ul>
+              <AllSaved count={others.length} />
             </div>
           )}
         </aside>
@@ -471,6 +590,7 @@ function Clamp({ children, className }: { children: string; className?: string }
 
 function Reading({ item, snapshot }: { item: Engagement; snapshot: Snapshot }) {
   const { target } = item;
+  const others = snapshot.conversations[item.kind];
   const comment = useComment(item);
   const notes = target.discussion ?? [];
   // The page's text starts with the title when that is all a listing gave.
@@ -543,11 +663,11 @@ function Reading({ item, snapshot }: { item: Engagement; snapshot: Snapshot }) {
         </aside>
       </div>
 
-      {comment.editable && item.alternatives.length > 0 && (
+      {comment.editable && others.length > 0 && (
         <section className="mt-12">
           <h3 className="mb-1 font-medium">Also worth reading</h3>
           <ul className="divide-y">
-            {item.alternatives.map((other) => (
+            {others.slice(0, BESIDE).map((other) => (
               <li key={other.url} className="flex items-center gap-5 py-3.5 max-sm:items-start">
                 <div className="min-w-0 flex-1">
                   <a
@@ -577,6 +697,7 @@ function Reading({ item, snapshot }: { item: Engagement; snapshot: Snapshot }) {
               </li>
             ))}
           </ul>
+          <AllSaved count={others.length} />
         </section>
       )}
     </>

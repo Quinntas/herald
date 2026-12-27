@@ -6,15 +6,26 @@ import {
   Mail,
   MousePointerClick,
   Pencil,
+  Plus,
   RefreshCw,
   Search,
   Send,
   Sparkles,
+  Trash2,
+  Undo2,
   X,
 } from "lucide-react";
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { Fragment, useId, useLayoutEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { canInvent, canRedraft, fillProblem, formAddress, isEmpty } from "@core/fill.ts";
+import {
+  canInvent,
+  canRedraft,
+  fillProblem,
+  formAddress,
+  isEmpty,
+  isMoot,
+  nameOf,
+} from "@core/fill.ts";
 import { postAddress } from "@core/posts.ts";
 import type {
   Cv,
@@ -25,7 +36,7 @@ import type {
   Job,
   Snapshot,
 } from "@core/types.ts";
-import { act, api, report, useSnapshot } from "../lib/data.ts";
+import { act, api, hideJob, report, useSnapshot } from "../lib/data.ts";
 import { flushAll, useAutoGrow } from "../lib/hooks.ts";
 import { href, navigate } from "../lib/router.tsx";
 import { Toggle, useSettings } from "../ui/config.tsx";
@@ -59,7 +70,6 @@ export function FillForm() {
 function ByEmail({ session }: { session: FillSession }) {
   const snapshot = useSnapshot();
   const job = snapshot.jobs.find((item) => item.id === session.jobId);
-  const [closing, setClosing] = useState(false);
   return (
     <div className="max-w-[760px] space-y-4">
       <Panel>
@@ -78,18 +88,7 @@ function ByEmail({ session }: { session: FillSession }) {
               </a>
             </p>
           </div>
-          <Button
-            size="sm"
-            disabled={closing}
-            onClick={async () => {
-              setClosing(true);
-              await flushAll();
-              await act("fill/close", {});
-              setClosing(false);
-            }}
-          >
-            <X /> Close
-          </Button>
+          <CloseForm session={session} />
         </div>
         <p className="mt-3 flex gap-2 text-13 text-soft">
           <Mail className="mt-0.5 size-3.5 shrink-0" />
@@ -109,6 +108,79 @@ function ByEmail({ session }: { session: FillSession }) {
         </>
       )}
     </div>
+  );
+}
+
+/** How it ended, for a form Herald cannot tell it of: you may have gone on in the window. */
+function Outcome({ session, onDone }: { session: FillSession; onDone?: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const { jobId } = session;
+  const end = async (path: string, done?: string) => {
+    setBusy(true);
+    await flushAll();
+    const ok =
+      path === "give-up" && jobId
+        ? await hideJob(jobId, "fill/give-up", {}, "Off your list")
+        : await act(`fill/${path}`, {}, done);
+    setBusy(false);
+    if (ok) onDone?.();
+  };
+  return (
+    <div className="flex flex-wrap gap-2">
+      <Button
+        variant="primary"
+        disabled={busy}
+        onClick={() => void end("applied", "Marked as applied")}
+      >
+        <ClipboardCheck /> I applied
+      </Button>
+      {session.jobId && (
+        <Button disabled={busy} onClick={() => void end("give-up")}>
+          <X /> I gave up
+        </Button>
+      )}
+      <Button variant="ghost" disabled={busy} onClick={() => void end("close")}>
+        {session.jobId ? "Decide later" : "Neither, close it"}
+      </Button>
+    </div>
+  );
+}
+
+/** Closes the form. For a job that is still open it asks how it went, or nobody would ever know. */
+function CloseForm({ session, busy = false }: { session: FillSession; busy?: boolean }) {
+  const { jobs } = useSnapshot();
+  const [asking, setAsking] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const job = jobs.find((item) => item.id === session.jobId);
+  const open = !session.applied && job && !["applied", "sent", "dismissed"].includes(job.status);
+  return (
+    <>
+      <Button
+        size="sm"
+        disabled={busy || closing}
+        onClick={async () => {
+          if (open) return setAsking(true);
+          setClosing(true);
+          await flushAll();
+          await act("fill/close", {});
+          setClosing(false);
+        }}
+      >
+        <X /> Close
+      </Button>
+      <Dialog
+        open={asking}
+        onClose={() => setAsking(false)}
+        title="How did it go?"
+        note={[session.title, session.company].filter(Boolean).join(" at ")}
+      >
+        <p className="mb-4 text-soft">
+          Replies to a job you applied to are followed. One you gave up on leaves your list, and
+          with “Decide later” it stays there as it is.
+        </p>
+        <Outcome session={session} onDone={() => setAsking(false)} />
+      </Dialog>
+    </>
   );
 }
 
@@ -299,7 +371,10 @@ function Session({ session }: { session: FillSession }) {
     return ok;
   };
   const press = ({ key, label }: FillButton) => void send("press", { step, key, label });
-  const left = session.fields.filter((field) => fillProblem(field, values[field.key] ?? null));
+  const valueOf = (field: FillField) => values[field.key] ?? null;
+  const left = session.fields.filter(
+    (field) => !isMoot(field, session.fields, valueOf) && fillProblem(field, valueOf(field)),
+  );
   // A wrong answer stops the typing. An empty one may be filled in by you in the window.
   const wrong = left.filter((field) => !isEmpty(values[field.key] ?? null, field.type));
   const sent = session.says?.good && !session.fields.length;
@@ -320,9 +395,7 @@ function Session({ session }: { session: FillSession }) {
                 {session.address.replace(/^https?:\/\/(www\.)?/, "")}
               </p>
             </div>
-            <Button size="sm" disabled={busy} onClick={() => void send("close", {})}>
-              <X /> Close
-            </Button>
+            <CloseForm session={session} busy={busy} />
           </div>
           {!session.closed && !session.applied && (
             <div className="mt-4">
@@ -352,12 +425,7 @@ function Session({ session }: { session: FillSession }) {
             </Button>
           </div>
         )}
-        {session.error && (
-          <Notice tone="bad">
-            {session.error}
-            {session.closed && ". Close this and open the address again to start over"}
-          </Notice>
-        )}
+        {session.error && <Notice tone="bad">{session.error}</Notice>}
         {session.yours && !session.closed && <Notice tone="warn">{session.yours}</Notice>}
         {session.paused &&
           !working &&
@@ -387,27 +455,61 @@ function Session({ session }: { session: FillSession }) {
             aside={left.length ? `${left.length} left to you` : "All answered"}
           >
             <ol className="divide-y border-y">
-              {session.fields.map((field) => (
-                <Question
-                  key={field.key}
-                  field={field}
-                  value={values[field.key] ?? null}
-                  edited={field.key in edits}
-                  cvs={settings.cvs}
-                  onChange={(value) => change(field.key, value)}
-                  draft={drafts[`${look}:${field.key}`]}
-                  onFind={async (text) =>
-                    (await api<{ options: string[] }>("fill/find", { step, key: field.key, text }))
-                      .options
-                  }
-                  writing={writing.includes(`${look}:${field.key}`)}
-                  onRedraft={
-                    connections.llm.mode !== "none" && (canRedraft(field) || canInvent(field))
-                      ? (note, invent) => redraft(field.key, note, invent)
-                      : undefined
-                  }
-                />
-              ))}
+              {session.fields.map((field, index) => {
+                const { section, type } = field;
+                const starts = section && session.fields[index - 1]?.section !== section;
+                const entry = session.fields.find(
+                  (it) => it.type === "entry" && it.section === section,
+                );
+                return (
+                  <Fragment key={field.key}>
+                    {starts && type !== "add" && (
+                      <SectionHead
+                        name={section}
+                        entry={entry}
+                        value={entry ? valueOf(entry) : null}
+                        edited={Boolean(entry && entry.key in edits)}
+                        onChange={(value) => entry && change(entry.key, value)}
+                      />
+                    )}
+                    {type === "add" ? (
+                      <MoreOf
+                        field={field}
+                        value={valueOf(field)}
+                        onChange={(value) => change(field.key, value)}
+                      />
+                    ) : (
+                      type !== "entry" &&
+                      !isMoot(field, session.fields, valueOf) && (
+                        <Question
+                          field={field}
+                          value={valueOf(field)}
+                          edited={field.key in edits}
+                          cvs={settings.cvs}
+                          onChange={(value) => change(field.key, value)}
+                          draft={drafts[`${look}:${field.key}`]}
+                          onFind={async (text) =>
+                            (
+                              await api<{ options: string[] }>("fill/find", {
+                                step,
+                                key: field.key,
+                                text,
+                              })
+                            ).options
+                          }
+                          writing={writing.includes(`${look}:${field.key}`)}
+                          onRedraft={
+                            connections.llm.mode !== "none" &&
+                            (canRedraft(field) || canInvent(field))
+                              ? (note, invent) => redraft(field.key, note, invent)
+                              : undefined
+                          }
+                        />
+                      )
+                    )}
+                  </Fragment>
+                );
+              })}
             </ol>
             <div className="mt-4 flex flex-wrap items-center gap-2">
               <Button
@@ -434,7 +536,7 @@ function Session({ session }: { session: FillSession }) {
               </Button>
               <p className="w-full text-13 text-faint">
                 {wrong.length
-                  ? `${wrong[0]?.label}: ${fillProblem(wrong[0] as FillField, values[wrong[0]?.key ?? ""] ?? null)}`
+                  ? `${nameOf(wrong[0] as FillField)}: ${fillProblem(wrong[0] as FillField, values[wrong[0]?.key ?? ""] ?? null)}`
                   : "This types the answers into the page and sends nothing. Some sites upload a CV as soon as it is attached."}
               </p>
             </div>
@@ -498,14 +600,36 @@ function Session({ session }: { session: FillSession }) {
             </Panel>
           </>
         )}
-        {session.closed && session.pressed.length > 0 && (
-          <Panel title="Did it go out?">
-            <Applied busy={busy} primary onClick={send} />
+        {session.closed && !session.applied && (
+          <Panel title="How did it go?">
+            <p className="mb-3 text-soft">
+              {session.pressed.length
+                ? "Herald cannot see any more whether it went out."
+                : "You may have sent it yourself in the window."}
+            </p>
+            <Outcome session={session} />
+            <div className="mt-4 border-t pt-4">
+              <Button
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  await openForm(
+                    session.jobId ? { jobId: session.jobId } : { address: session.address },
+                  );
+                  setBusy(false);
+                }}
+              >
+                <AppWindow /> Open the form again
+              </Button>
+            </div>
           </Panel>
         )}
       </div>
 
-      <Panel title="The page now" className="lg:sticky lg:top-4">
+      <Panel
+        title={session.closed ? "The page as it was" : "The page now"}
+        className="lg:sticky lg:top-4"
+      >
         {session.picture ? (
           <a href={`/api/fill/picture?${look}.${session.picture}`} target="_blank" rel="noreferrer">
             <img
@@ -517,13 +641,15 @@ function Session({ session }: { session: FillSession }) {
         ) : (
           <p className="text-soft">A picture shows here once the page is open.</p>
         )}
-        <p className="mt-3 flex gap-2 text-13 text-faint">
-          <AppWindow className="mt-0.5 size-3.5 shrink-0" />
-          <span>
-            It is open in a Firefox window on the computer Herald runs on. Passwords and captchas
-            are yours to do there.
-          </span>
-        </p>
+        {!session.closed && (
+          <p className="mt-3 flex gap-2 text-13 text-faint">
+            <AppWindow className="mt-0.5 size-3.5 shrink-0" />
+            <span>
+              It is open in a Firefox window on the computer Herald runs on. Passwords and captchas
+              are yours to do there.
+            </span>
+          </p>
+        )}
       </Panel>
 
       <Dialog
@@ -556,7 +682,7 @@ function Session({ session }: { session: FillSession }) {
               Not filled in by Herald:{" "}
               {session.fields
                 .filter((field) => field.problem)
-                .map((field) => field.label)
+                .map(nameOf)
                 .join(", ")}
               .
             </p>
@@ -619,19 +745,27 @@ const shownValue = (field: FillField, value: FillValue, cvs: Cv[]) =>
         : (value ?? "");
 
 /** What the page holds, read back from it. */
-function Filled({ fields, cvs }: { fields: FillField[]; cvs: Cv[] }) {
+function Filled({ fields: all, cvs }: { fields: FillField[]; cvs: Cv[] }) {
+  const fields = all.filter(
+    (field) =>
+      !isMoot(field, all) && (field.problem || (field.type !== "entry" && field.type !== "add")),
+  );
   const good = fields.filter((field) => field.filled).length;
   return (
     <Panel title="On the page now" aside={`${good} of ${fields.length} filled in`}>
       <dl className="divide-y border-y">
         {fields.map((field) => (
           <div key={field.key} className="grid gap-x-4 gap-y-0.5 py-2.5 md:grid-cols-[200px_1fr]">
-            <dt className="text-13 text-soft">{field.label}</dt>
+            <dt className="text-13 text-soft">
+              {field.entry && <span className="block text-faint">{field.section}</span>}
+              {field.label}
+            </dt>
             <dd className="flex min-w-0 items-start gap-2">
               <span className="line-clamp-3 min-w-0 flex-1 wrap-anywhere whitespace-pre-line">
                 {shownValue(field, field.value, cvs) || (
                   <span className="text-faint">Left empty</span>
                 )}
+                {field.note && <span className="block text-13 text-warn">{field.note}</span>}
               </span>
               {field.problem ? (
                 <Pill tone="warn">
@@ -660,6 +794,128 @@ const FROM: Record<NonNullable<FillField["from"]>, string> = {
   invented: "Made up by Claude, check it",
 };
 const NONE = "—";
+
+/** The name of a part of the form. An entry of a list can be taken off the form here. */
+function SectionHead({
+  name,
+  entry,
+  value,
+  edited,
+  onChange,
+}: {
+  name: string;
+  entry: FillField | undefined;
+  value: FillValue;
+  edited: boolean;
+  onChange: (value: FillValue) => void;
+}) {
+  const going = value === "remove";
+  return (
+    <li className="bg-sunken/60 px-3 py-2.5">
+      <div className="flex min-h-8 items-center gap-3">
+        <h3 className={cx("min-w-0 flex-1 font-semibold", going && "text-faint line-through")}>
+          {name}
+        </h3>
+        {going && <Pill tone="warn">Will be removed</Pill>}
+        {entry && (
+          <Button size="sm" variant="ghost" onClick={() => onChange(going ? "keep" : "remove")}>
+            {going ? <Undo2 /> : <Trash2 />} {going ? "Keep it" : "Remove"}
+          </Button>
+        )}
+      </div>
+      {entry?.problem && <p className="text-13 text-warn">{entry.problem}</p>}
+      {going && !edited && entry?.basis && (
+        <p className="text-13 text-soft">Claude suggests this: {entry.basis}</p>
+      )}
+    </li>
+  );
+}
+
+/** Empty entries to add to a list, which Claude then fills in with what is missing. */
+function MoreOf({
+  field,
+  value,
+  onChange,
+}: {
+  field: FillField;
+  value: FillValue;
+  onChange: (value: FillValue) => void;
+}) {
+  const count = Number(value ?? 0);
+  return (
+    <li className="py-2.5">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="min-w-0 flex-1 text-13 text-soft">
+          {count
+            ? `${count} more in ${field.section}, to fill in after this`
+            : `Something missing in ${field.section}?`}
+        </span>
+        {count > 0 && (
+          <Button size="sm" variant="ghost" onClick={() => onChange(String(count - 1))}>
+            <Undo2 /> One less
+          </Button>
+        )}
+        <Button size="sm" disabled={count >= 9} onClick={() => onChange(String(count + 1))}>
+          <Plus /> Add {count ? "another" : "one"}
+        </Button>
+      </div>
+      {count > 0 && field.basis && <p className="text-13 text-faint">{field.basis}</p>}
+      {field.problem && <p className="text-13 text-warn">{field.problem}</p>}
+    </li>
+  );
+}
+
+/** For a box on the page that keeps everything picked from its list, such as skills. */
+function Tags({
+  id,
+  field,
+  value,
+  onChange,
+  onFind,
+}: {
+  id: string;
+  field: FillField;
+  value: string[];
+  onChange: (value: FillValue) => void;
+  onFind: (text: string) => Promise<string[]>;
+}) {
+  const [text, setText] = useState("");
+  const add = (next: FillValue) => {
+    if (typeof next !== "string" || !field.options.concat(found.current).includes(next))
+      return setText(typeof next === "string" ? next : "");
+    if (!value.includes(next)) onChange([...value, next]);
+    setText("");
+  };
+  /** What the page offered, to tell a pick from what is still being typed. */
+  const found = useRef<string[]>([]);
+  return (
+    <div className="space-y-2">
+      {value.length > 0 && (
+        <ul className="flex flex-wrap gap-1.5">
+          {value.map((tag) => (
+            <li key={tag}>
+              <button
+                type="button"
+                aria-label={`Take out ${tag}`}
+                onClick={() => onChange(value.filter((other) => other !== tag))}
+                className="inline-flex min-h-8 items-center gap-1.5 rounded-lg border border-accent bg-accent-wash px-2.5 py-1 text-left text-13 text-accent-ink max-md:min-h-11"
+              >
+                {tag} <X className="size-3.5 shrink-0" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      <Finder
+        id={id}
+        field={field}
+        text={text}
+        onChange={add}
+        onFind={async (asked) => (found.current = await onFind(asked))}
+      />
+    </div>
+  );
+}
 
 /** Offered as buttons up to here. A longer list only completes what you type. */
 const MOST_SHOWN = 30;
@@ -812,6 +1068,8 @@ function Question({
     if (!writing && onRedraft && (await onRedraft(note, invent))) setNote("");
   };
   const editor = () => {
+    if (field.search && field.type === "many")
+      return <Tags id={id} field={field} value={chosen} onChange={onChange} onFind={onFind} />;
     if (field.search)
       return <Finder id={id} field={field} text={text} onChange={onChange} onFind={onFind} />;
     switch (field.type) {
@@ -904,9 +1162,10 @@ function Question({
         return (
           <Input
             id={id}
-            type={field.type === "date" ? "date" : "text"}
+            type={field.type === "date" || field.type === "month" ? field.type : "text"}
+            placeholder={field.type === "month" ? "YYYY-MM" : undefined}
             inputMode={field.type === "number" ? "decimal" : undefined}
-            className={field.type === "number" || field.type === "date" ? "w-44" : "max-w-md"}
+            className={["number", "date", "month"].includes(field.type) ? "w-44" : "max-w-md"}
             autoComplete="off"
             value={text}
             onChange={(event) => onChange(event.target.value || null)}
@@ -944,6 +1203,7 @@ function Question({
         )}
       </div>
       {warning && <p className="mt-1 text-13 text-warn">{warning}.</p>}
+      {!edited && field.note && <p className="mt-1 text-13 text-warn">{field.note}</p>}
       {onRedraft && (isText || isEmpty(value, field.type)) && (
         <form
           className="mt-2 flex flex-wrap items-center gap-2"

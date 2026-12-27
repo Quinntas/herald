@@ -120,6 +120,62 @@ const PAGES: Record<string, string> = {
   "/code": `<form><p>We sent a code to your email.</p><label>Verification code<input name="code"></label><button>Continue</button></form>`,
 };
 
+/**
+ * A page of jobs, schools and skills the way Workday draws it: filled in badly from a CV, dates in a
+ * box for each part, everything drawn again when an entry comes or goes, and a box drawn again once
+ * it is left. What it holds in the end is in `window.state`.
+ */
+PAGES["/experience"] =
+  `<div id="app"></div><div id="popup"></div><style>.see{opacity:0}</style><script>
+  let uid = 220;
+  const job = (title = '', company = '', from = '', to = '', here = false, about = '') => ({ id: 'work-' + uid++, title, company, place: '', here, from, to, about });
+  const state = window.state = {
+    jobs: [job('Senior Engineer', 'Ana Souza', '', '', false, 'Backend'), job('Lead', 'Ledger Project', '2024-09', '', true), job('Tech Lead, Acme', 'Acme', '2025-03', '', true)],
+    langs: [{ id: 'lang-1', name: 'English', level: '' }, { id: 'lang-2', name: 'Portuguese', level: '' }],
+    skills: ['Business (Suggested)', 'Docker (Software) (Suggested)'], sites: [], files: [], sent: 0 };
+  const ALL = ['Python (Programming Language)', 'Python Tools', 'Go (Programming Language)', 'Go (Game)', 'Docker (Software)', 'PostgreSQL'];
+  const esc = (text) => text.replace(/"/g, '&quot;');
+  const text = (key, it, name, label, star) => '<div><label for="' + it.id + '--' + name + '"><span>' + label + (star ? '<abbr aria-hidden="true">*</abbr>' : '') + '</span></label><div><input id="' + it.id + '--' + name + '" name="' + name + '" data-set="' + key + '.' + name + '" aria-required="' + !!star + '" value="' + esc(it[name]) + '"></div></div>';
+  const date = (key, it, name, label) => { const [y = '', m = ''] = it[name].split('-'), at = it.id + '--' + name;
+    const box = (part, max, now) => '<div><div aria-hidden="true">' + (now || part) + '</div><input class="see" role="spinbutton" aria-label="' + part + '" aria-valuemax="' + max + '" aria-required="true" id="' + at + '-' + part + '" data-date="' + key + '.' + name + '" value="' + (now ? Number(now) : '') + '"></div>';
+    return '<div><fieldset><legend><label><span>' + label + '<abbr aria-hidden="true">*</abbr></span></label></legend><div aria-hidden="true" id="now-' + at + '">current value is ' + (it[name] || 'MM/YYYY') + '</div><div role="group" aria-labelledby="now-' + at + '"><div>' + box('Month', 12, m) + '<div>/</div>' + box('Year', 9999, y) + '</div><div role="button" aria-label="Calendar">c</div></div></fieldset></div>'; };
+  const group = (name, inside, note = '') => '<div role="group" aria-labelledby="' + name.replace(/ /g, '-') + '"><h4 id="' + name.replace(/ /g, '-') + '">' + name + '</h4>' + note + inside + '</div>';
+  const cut = (list, index) => '<button data-cut="' + list + '.' + index + '"><span>Delete</span></button>';
+  const list = (it, name, label, now) => '<div><label for="' + it.id + '--' + name + '"><span>' + label + '<abbr aria-hidden="true">*</abbr></span></label><button type="button" aria-haspopup="listbox" id="' + it.id + '--' + name + '" aria-label="' + label + ' ' + (now || 'Select One') + ' Required">' + (now || 'Select One') + '</button></div>';
+  const add = (list, some) => '<div><button data-add="' + list + '">' + (some.length ? 'Add Another' : 'Add') + '</button></div>';
+  const app = document.querySelector('#app'), popup = document.querySelector('#popup');
+  const draw = () => { app.innerHTML = '<h3>My Experience</h3>' +
+    group('Work Experience', state.jobs.map((it, n) => group('Work Experience ' + (n + 1), text('jobs.' + n, it, 'title', 'Job Title', 1) + text('jobs.' + n, it, 'company', 'Company', 1) + text('jobs.' + n, it, 'place', 'Location') +
+      '<div><label for="' + it.id + '--here">I currently work here</label><input type="checkbox" name="here" data-here="' + n + '" id="' + it.id + '--here"' + (it.here ? ' checked' : '') + '></div>' + date('jobs.' + n, it, 'from', 'From') + (it.here ? '' : date('jobs.' + n, it, 'to', 'To')) +
+      '<div><label for="' + it.id + '--about">Role Description</label><textarea id="' + it.id + '--about" data-set="jobs.' + n + '.about">' + it.about + '</textarea></div>', n ? cut('jobs', n) : '')).join('') + add('jobs', state.jobs)) +
+    group('Languages', state.langs.map((it, n) => group('Language ' + (n + 1), list(it, 'name', 'Language', it.name) + list(it, 'level', 'Overall', it.level), cut('langs', n))).join('') + add('langs', state.langs)) +
+    group('Skills', '<div><label for="skills"><span>Type to Add Skills<abbr aria-hidden="true">*</abbr></span></label><div data-automation-id="multiSelectContainer"><input id="skills" enterkeyhint="search" placeholder="Search" aria-required="true" autocomplete="off"><div aria-hidden="true">' + state.skills.length + ' items selected</div><ul role="listbox" aria-label="items selected">' + state.skills.map((it, n) => '<li role="presentation"><div role="option" aria-label="' + it + ', press delete to clear value."><div data-automation-id="DELETE_charm" data-drop="' + n + '" style="width:12px;height:12px"></div><p>' + it + '</p></div></li>').join('') + '</ul></div></div>') +
+    group('Resume/CV', '<div><label id="up"><span>Upload a file (5MB max)<abbr>*</abbr></span></label><div aria-labelledby="up"><div>Drop files here</div><button type="button">Select files</button><input type="file" multiple style="display:none"></div>' + state.files.map((it) => '<div><div>' + it + '</div><div>102 KB</div></div>').join('') + '</div>') +
+    group('Websites', '<p>Add any relevant websites.</p>' + state.sites.map((it, n) => group('Websites ' + (n + 1), text('sites.' + n, it, 'url', 'URL', 1), cut('sites', n))).join('') + add('sites', state.sites)) +
+    '<button data-back>Back</button><button data-next>Save and Continue</button>'; };
+  draw();
+  const target = (path) => { const [name, at, key] = path.split('.'); return [state[name][at], key]; };
+  const close = () => (popup.innerHTML = '');
+  const offer = (rows, pick) => { popup.innerHTML = '<div role="listbox">' + rows.map((it) => '<div role="option">' + it + '</div>').join('') + '</div>'; popup.onmousedown = (event) => { event.preventDefault(); const row = event.target.closest('[role=option]'); if (row) pick(row.textContent); }; };
+  app.addEventListener('focusout', (event) => { const { set } = event.target.dataset; close(); if (!set) return; const [it, key] = target(set); if (it[key] === event.target.value) return; it[key] = event.target.value;
+    // Drawn again, as a page does when a box goes from wrong to right.
+    const again = event.target.cloneNode(true); again.removeAttribute('data-herald'); again.value = it[key]; event.target.replaceWith(again); });
+  app.addEventListener('change', (event) => { const { here } = event.target.dataset; if (here) { const it = state.jobs[here]; it.here = event.target.checked; if (it.here) it.to = ''; draw(); } if (event.target.type === 'file') { const names = [...event.target.files].map((it) => it.name); setTimeout(() => { state.files.push(...names); draw(); }, 300); } });
+  app.addEventListener('click', (event) => { const hit = event.target.closest('button,[data-drop]'); if (!hit) return; const { cut, add, drop } = hit.dataset;
+    if (cut) { const [name, at] = cut.split('.'); setTimeout(() => { state[name].splice(at, 1); draw(); }, 200); }
+    if (add) { setTimeout(() => { state[add].push(add === 'jobs' ? job() : { id: add + '-' + uid++, url: '', name: '', level: '' }); draw(); }, 200); }
+    if (drop) { state.skills.splice(drop, 1); draw(); }
+    if (hit.getAttribute('aria-haspopup')) { const [id, key] = hit.id.split('--'); offer(key === 'level' ? ['Beginner', 'Intermediate', 'Fluent'] : ['English', 'Portuguese', 'Spanish'], (row) => { state.langs.find((it) => it.id === id)[key] = row; close(); draw(); }); }
+    if ('next' in hit.dataset) { state.sent += 1; document.body.innerHTML = '<h1>Thank you for applying!</h1>'; } });
+  app.addEventListener('keydown', (event) => { const box = event.target;
+    if (event.key === 'Escape') close();
+    if (box.id === 'skills' && event.key === 'Enter') { const asked = box.value.toLowerCase(); setTimeout(() => { const rows = ALL.filter((it) => it.toLowerCase().startsWith(asked)); const pick = (row) => { if (!state.skills.includes(row)) state.skills.push(row); close(); draw(); };
+      if (rows.length === 1) pick(rows[0]); else offer(rows, pick); }, 250); }
+    const { date } = box.dataset; if (!date) return; event.preventDefault(); const month = box.getAttribute('aria-label') === 'Month'; let now = box.value;
+    if (event.key === 'Backspace') now = ''; else if (/^\\d$/.test(event.key)) now = String(Number((now + event.key).slice(month ? -2 : -4))); else return;
+    box.value = now; const [it, key] = target(date); let [y = '', m = ''] = it[key].split('-'); if (month) m = now && now.padStart(2, '0'); else y = now && now.padStart(4, '0'); it[key] = y + '-' + m; });
+</script>`;
+
 let browser: Browser;
 let folder: string;
 let db: Awaited<ReturnType<typeof openDb>>;
@@ -130,8 +186,10 @@ let received: Record<string, unknown>[] = [];
 let asked: { system: string; prompt: string }[] = [];
 let statuses: string[][] = [];
 let drafts: string[][] = [];
-let answers: object[] = [];
+let answers: object[] | ((prompt: string) => object[]) = [];
 let work: ActivityItem[] = [];
+let found: ActivityItem[] = [];
+let searched: unknown[][] = [];
 
 beforeAll(async () => {
   folder = mkdtempSync(join(tmpdir(), "herald-filler-"));
@@ -178,6 +236,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   [received, asked, statuses, drafts, answers, work] = [[], [], [], [], [], []];
+  [found, searched] = [[], []];
   store = new Store(db);
   const real = new Tasks({ store } as ConstructorParameters<typeof Tasks>[0]);
   store.connections = async () => ({}) as Connections;
@@ -208,12 +267,20 @@ beforeEach(async () => {
       jobByEmail: real.jobByEmail.bind(real),
       draftApplication: async (...args: string[]) => void drafts.push(args),
       recentWork: async () => work,
+      findWork: async (...args: unknown[]) => {
+        searched.push(args);
+        return found;
+      },
     },
     llm: {
       mode: "cli",
       ask: async (ask: { system: string; prompt: string }) => {
         asked.push(ask);
-        return { role: "Backend Engineer", company: "Example Pay", answers };
+        return {
+          role: "Backend Engineer",
+          company: "Example Pay",
+          answers: typeof answers === "function" ? answers(ask.prompt) : answers,
+        };
       },
     },
   } as unknown as ConstructorParameters<typeof Filler>[0]);
@@ -615,6 +682,7 @@ const BUG = "A retry sent the same payment twice, so I gave each request a key o
 
 test("applies by itself, from the posting to the confirmation", async () => {
   work = [{ id: "pr-1", kind: "pr", repo: "ana/ledger", title: "Stop double payments", detail: "Idempotency keys", at: 1, url: null, takeaway: null, usedBy: null } as unknown as ActivityItem]; // prettier-ignore
+  found = [{ ...(work[0] as ActivityItem), id: "commit:2", title: "Retry with backoff" }];
   answers = [{ number: 1, known: true, source: "pr-1", values: [BUG], why: "", invented: false }];
   const state = await byItself("/auto");
   expect(state).toMatchObject({
@@ -625,8 +693,11 @@ test("applies by itself, from the posting to the confirmation", async () => {
   });
   expect(received).toEqual([{ email: "ana@example.com", bug: BUG }]);
   expect((await store.snapshot()).jobs).toMatchObject([{ source: "added", status: "applied" }]);
-  // Claude had the work the posts are written from.
+  // Claude had the work the posts are written from, and what a search for the question found.
   expect(asked.at(-1)?.prompt).toContain("Stop double payments");
+  expect(asked.at(-1)?.prompt).toContain("Retry with backoff");
+  expect(searched).toHaveLength(1);
+  expect(searched[0]?.[2]).toEqual([expect.stringContaining("Tell us about a hard bug")]);
 }, 60_000);
 
 test("made-up answers are asked for only when you allow it, and wait for you to see them", async () => {
@@ -715,4 +786,178 @@ test("stopping it leaves the next button to you", async () => {
   await Bun.sleep(300);
   expect(state).toMatchObject({ auto: false, phase: "next", pressed: [] });
   expect(await browser.contexts().at(-1)?.pages()[0]?.title()).toBe("");
+}, 60_000);
+
+/** Answers by the words of the question, whatever number each has in the prompt. */
+const replies = (known: Record<string, string[]>) => (prompt: string) =>
+  [...(prompt.split("=== Questions")[1] ?? "").matchAll(/^(\d+)\. (.+)$/gm)].flatMap(
+    ([, number, label]) =>
+      known[label ?? ""]
+        ? [{ number: Number(number), known: true, source: "CV", values: known[label ?? ""], why: "CV", invented: false }] // prettier-ignore
+        : [],
+  );
+const pageState = () =>
+  browser
+    .contexts()
+    .at(-1)
+    ?.pages()[0]
+    ?.evaluate(
+      () =>
+        (
+          window as unknown as {
+            state: { jobs: object[]; langs: object[]; skills: string[]; sites: object[]; files: string[] }; // prettier-ignore
+          }
+        ).state,
+    );
+const inSection = (state: FillSession, section: string, label: string) => {
+  const found = state.fields.find((it) => it.section === section && it.label === label);
+  if (!found) throw new Error(`No ${label} in ${section}`);
+  return found;
+};
+
+test("sorts out a page of jobs that a website filled in badly", async () => {
+  answers = replies({
+    "[Work Experience 1] Job Title": ["Tech Lead"],
+    "[Work Experience 1] Company": ["Acme"],
+    "[Work Experience 1] I currently work here": ["yes"],
+    "[Work Experience 1] From": ["2025-03"],
+    "[Work Experience 1] Role Description": ["Led four engineers."],
+    "[Work Experience 2] Keep this entry": ["keep"],
+    "[Work Experience 2] Job Title": ["Backend Developer"],
+    "[Work Experience 2] Company": ["Globex"],
+    "[Work Experience 2] I currently work here": ["no"],
+    "[Work Experience 2] From": ["2023-02"],
+    "[Work Experience 2] To": ["2025-02"],
+    "[Work Experience 3] Keep this entry": ["remove"],
+    "[Work Experience] How many more to add": ["0"],
+    "[Language 1] Overall": ["Intermediate"],
+    "[Language 2] Overall": ["Fluent"],
+    "[Skills] Type to Add Skills": ["Docker (Software)", "Python", "Go", "PostgreSQL", "Zig"],
+    "[Websites] How many more to add": ["1"],
+    "[Websites 1] URL": ["https://ana.example.dev"],
+  });
+  let state = await open("/experience");
+  expect(state).toMatchObject({ phase: "answers", error: null });
+  // What the website guessed is gone over, and says what it was.
+  expect(asked.map((it) => it.prompt).join()).toContain("The page has: Ledger Project");
+  expect(inSection(state, "Work Experience 1", "Company")).toMatchObject({
+    value: "Acme",
+    from: "cv",
+    required: true,
+    basis: "CV The page had “Ana Souza”.",
+  });
+  expect(inSection(state, "Work Experience 1", "To")).toMatchObject({
+    type: "month",
+    problem: null,
+  });
+  expect(inSection(state, "Work Experience 2", "From").value).toBe("2023-02");
+  // A place in a job is not where you live.
+  expect(inSection(state, "Work Experience 1", "Location").value).toBeNull();
+  expect(inSection(state, "Language 2", "Overall").options).toEqual([
+    "Beginner",
+    "Intermediate",
+    "Fluent",
+  ]);
+  expect(state.fields.find((it) => it.type === "file")).toMatchObject({
+    label: "Resume/CV",
+    value: "cv-1",
+    required: true,
+  });
+  expect(state.buttons.map((it) => it.label)).not.toContain("Delete");
+  // Nothing is touched before you approve it.
+  expect((await pageState())?.jobs).toHaveLength(3);
+
+  await filler.fill(state.step, {});
+  state = await ready();
+  // The job you left, once it is no longer the current one, asks when it ended.
+  const problems = () => state.fields.filter((it) => it.problem).map((it) => [it.section, it.label, it.problem]); // prettier-ignore
+  expect([state.phase, state.error, problems()]).toEqual(["answers", null, []]);
+  expect(inSection(state, "Work Experience 2", "To").value).toBe("2025-02");
+  expect(inSection(state, "Websites 1", "URL").value).toBe("https://ana.example.dev");
+  await filler.fill(state.step, {});
+  state = await ready();
+  expect([state.phase, state.error, problems()]).toEqual(["next", null, []]);
+  expect(await pageState()).toMatchObject({
+    jobs: [
+      { title: "Tech Lead", company: "Acme", here: true, from: "2025-03", about: "Led four engineers." }, // prettier-ignore
+      {
+        title: "Backend Developer",
+        company: "Globex",
+        here: false,
+        from: "2023-02",
+        to: "2025-02",
+      },
+    ],
+    langs: [
+      { name: "English", level: "Intermediate" },
+      { name: "Portuguese", level: "Fluent" },
+    ],
+    skills: [
+      "Docker (Software) (Suggested)",
+      "Python (Programming Language)",
+      "Go (Programming Language)",
+      "PostgreSQL",
+    ],
+    sites: [{ url: "https://ana.example.dev" }],
+    // Attached once, also when filled in twice.
+    files: ["ana.pdf"],
+  });
+  expect(inSection(state, "Skills", "Type to Add Skills").note).toBe("Not in the page's list: Zig");
+  expect(state.buttons[0]).toMatchObject({ label: "Save and Continue", kind: "next" });
+  // One job's answers are not kept for another form.
+  expect((await store.settings()).strider.answers).toHaveLength(2);
+}, 90_000);
+
+test("an entry you want to keep stays, and yours goes", async () => {
+  let state = await open("/experience");
+  expect(inSection(state, "Work Experience 2", "Keep this entry").value).toBe("keep");
+  const values = {
+    [inSection(state, "Work Experience 2", "Keep this entry").key]: "remove",
+    [inSection(state, "Work Experience 3", "Job Title").key]: "Tech Lead",
+  };
+  await filler.fill(state.step, values);
+  state = await ready();
+  expect((await pageState())?.jobs).toMatchObject([
+    { title: "Senior Engineer" },
+    { title: "Tech Lead", company: "Acme", from: "2025-03" },
+  ]);
+  expect(inSection(state, "Work Experience 2", "Job Title")).toMatchObject({
+    value: "Tech Lead",
+    filled: true,
+  });
+}, 60_000);
+
+test("giving up takes the job off your list", async () => {
+  const job = { id: "remotive:2", source: "remotive", title: "Go Engineer", company: "Acme", status: "new", url: "x", foundAt: 1, emails: [], flags: [] } as unknown as Job; // prettier-ignore
+  await store.saveJob(job, "A posting");
+  await open("/picky", job.id);
+  await browser.contexts().at(-1)?.close();
+  await filler.giveUp();
+  expect(statuses).toEqual([[job.id, "dismissed"]]);
+  expect(filler.state).toBeNull();
+  // One opened from an address is no job of yours yet.
+  await open("/picky");
+  await expect(filler.giveUp()).rejects.toThrow("no job");
+}, 60_000);
+
+test("by itself, it sorts the jobs out once and goes on", async () => {
+  answers = replies({
+    "[Work Experience 1] I currently work here": ["yes"],
+    "[Work Experience 1] From": ["2025-03"],
+    "[Work Experience 2] Keep this entry": ["remove"],
+    "[Work Experience 3] Keep this entry": ["remove"],
+    "[Language 1] Overall": ["Fluent"],
+    "[Language 2] Keep this entry": ["remove"],
+    "[Websites] How many more to add": ["1"],
+    "[Websites 1] URL": ["https://ana.example.dev"],
+  });
+  const state = await byItself("/experience");
+  expect(state).toMatchObject({ error: null, pressed: ["Save and Continue"], closed: false });
+  expect(await pageState()).toMatchObject({
+    jobs: [{ title: "Senior Engineer", from: "2025-03" }],
+    langs: [{ name: "English", level: "Fluent" }],
+    skills: ["Business (Suggested)", "Docker (Software) (Suggested)"],
+    sites: [{ url: "https://ana.example.dev" }],
+    files: ["ana.pdf"],
+  });
 }, 60_000);

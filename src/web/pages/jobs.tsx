@@ -26,19 +26,25 @@ import { Popover } from "radix-ui";
 import { useState } from "react";
 import {
   NOTE_MAX,
+  REPLY_KINDS,
+  REPLY_LABEL,
   SOURCE_LABEL,
   type Job,
   type JobMessage,
   type JobSource,
+  type ReplyKind,
   type Snapshot,
 } from "@core/types.ts";
 import {
   applyWay,
+  byLastReply,
   companiesOf,
   companyKey,
   companyName,
   compareJobs,
+  isOngoing,
   kindOf,
+  lastReply,
   SORTS,
   type ApplyWay,
   type CompanyCount,
@@ -46,7 +52,7 @@ import {
 } from "@core/openings.ts";
 import { applyAddress, openingPage } from "@core/apply.ts";
 import { siteLabel, siteOf, TAG_LABEL, tagsOf, tagText, type Tag } from "@core/tags.ts";
-import { act, copyAndOpen, useSnapshot } from "../lib/data.ts";
+import { act, copyAndOpen, hideJob, useSnapshot } from "../lib/data.ts";
 import { flushAll, useAutoGrow, useDraft } from "../lib/hooks.ts";
 import { href, Link, navigate, setQuery, useLocation } from "../lib/router.tsx";
 import { shortDate, when } from "../ui/bits.tsx";
@@ -72,16 +78,15 @@ import { ReminderForm, ReminderNotice, Replies } from "./job-followup.tsx";
 import { JobSettings } from "./jobs-settings.tsx";
 import { StriderFormEditor } from "./strider-form.tsx";
 
-type View = "review" | "contact" | "applied" | "dismissed";
+type View = "review" | "ongoing" | "applied";
 
 /** Someone to write to: an address in the posting, or the person who posted it. */
 const reachable = (job: Job) => job.emails.length > 0 || Boolean(job.poster);
 
 const VIEWS: Record<View, (job: Job) => boolean> = {
   review: (job) => ["new", "drafted", "failed", "scheduled", "sending"].includes(job.status),
-  contact: (job) => reachable(job) && job.status !== "dismissed",
+  ongoing: isOngoing,
   applied: (job) => job.status === "sent" || job.status === "applied",
-  dismissed: (job) => job.status === "dismissed",
 };
 
 /** "listing" takes in every site that lists jobs, so all but people's own posts on LinkedIn. */
@@ -99,6 +104,15 @@ const WAYS: Record<ApplyWay, string> = {
 /** As wide as its words, so the three share the row without cutting any of them short. */
 const FILTER = "h-8 w-auto min-w-0 flex-auto gap-1 px-2 text-[13px] max-md:text-[13px]";
 
+const CHIP = "inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-2xs font-medium whitespace-nowrap text-soft hover:text-ink max-md:h-9"; // prettier-ignore
+const CHOSEN = "border-accent bg-accent-wash text-accent-ink";
+
+/** How far down the list you were, for when you come back to it. */
+let listTop = 0;
+const backDown = (list: HTMLElement | null) => {
+  if (list) list.scrollTop = listTop;
+};
+
 /** The value in the address when it is one the filter knows. */
 const pick = <T extends string>(known: Record<T, unknown>, value: string | undefined) =>
   value !== undefined && Object.hasOwn(known, value) ? (value as T) : null;
@@ -113,15 +127,18 @@ function sift(
     way: ApplyWay | null;
     company: string | null;
     tags: Tag[];
+    /** Only the ones that stand here. For the jobs you hear back from. */
+    stage: ReplyKind | null;
     sort: JobSort;
   },
 ) {
-  const { view, on, way, company, tags } = wanted;
+  const { view, on, way, company, tags, stage } = wanted;
   const words = wanted.search.toLowerCase().split(/\s+/).filter(Boolean);
-  const shown = jobs.filter(VIEWS[view] ?? VIEWS.review).filter((job) => {
+  const found = jobs.filter(VIEWS[view]).filter((job) => {
     const hay = `${job.title} ${job.company} ${job.location}`.toLowerCase();
     return words.every((word) => hay.includes(word));
   });
+  const shown = stage ? found.filter((job) => job.stage === stage) : found;
   const bySite = (job: Job) => !on || postedOn(job, on);
   const byWay = (job: Job) => !way || applyWay(job) === way;
   const byCompany = (job: Job) => !company || companyKey(job) === company;
@@ -130,9 +147,13 @@ function sift(
     const has = tagsOf(job);
     return tags.every((tag) => has.includes(tag));
   };
-  const list = shown.filter((job) => bySite(job) && byWay(job) && byCompany(job) && byTags(job));
+  const fits = (job: Job) => bySite(job) && byWay(job) && byCompany(job) && byTags(job);
+  const list = shown.filter(fits);
   return {
-    list: list.sort(compareJobs[wanted.sort]),
+    list: list.sort(
+      view === "ongoing" && wanted.sort === "suggested" ? byLastReply : compareJobs[wanted.sort],
+    ),
+    stages: Object.groupBy(found.filter(fits), (job) => job.stage ?? "received"),
     sites: Object.groupBy(
       shown.filter((job) => byWay(job) && byCompany(job) && byTags(job)),
       siteOf,
@@ -151,7 +172,8 @@ function sift(
 export function Jobs() {
   const snapshot = useSnapshot();
   const { query } = useLocation();
-  const view = (query.view as View | undefined) ?? "review";
+  const view = pick(VIEWS, query.view) ?? "review";
+  const stage = view === "ongoing" ? pick(REPLY_LABEL, query.stage) : null;
   // Links from before there was a filter by site used ?kind=post.
   const on: PostedOn | null =
     query.on === "listing" || query.kind === "listing"
@@ -162,7 +184,7 @@ export function Jobs() {
   const way = pick(WAYS, query.apply);
   const company = query.company || null;
   const sort = pick(SORTS, query.sort) ?? "suggested";
-  const [search, setSearch] = useState("");
+  const search = query.q ?? "";
   const task = snapshot.tasks.jobs;
   const writing = snapshot.tasks.applications;
   const { minScore } = snapshot.settings.jobs;
@@ -171,16 +193,17 @@ export function Jobs() {
     (job) => job.status === "new" && reachable(job) && (job.score ?? 0) >= minScore,
   ).length;
 
-  const { list, sites, ways, companies, tagged } = sift(snapshot.jobs, {
+  const { list, sites, ways, companies, tagged, stages } = sift(snapshot.jobs, {
     view,
     search,
     on,
     way,
     company,
     tags,
+    stage,
     sort,
   });
-  const filtered = Boolean(search.trim() || on || way || company || tags.length);
+  const filtered = Boolean(search.trim() || on || way || company || tags.length || stage);
   const siteCount = (site: JobSource) => sites[site]?.length ?? 0;
   const listings = (Object.keys(sites) as JobSource[])
     .filter((site) => site !== "linkedin-posts")
@@ -196,12 +219,10 @@ export function Jobs() {
   const siblings = selected
     ? snapshot.jobs.filter(
         (job) =>
-          job.id !== selected.id &&
-          (VIEWS[view] ?? VIEWS.review)(job) &&
-          companyKey(job) === companyKey(selected),
+          job.id !== selected.id && VIEWS[view](job) && companyKey(job) === companyKey(selected),
       ).length
     : 0;
-  const clear = { on: null, kind: null, apply: null, tags: null, company: null };
+  const clear = { on: null, kind: null, apply: null, tags: null, company: null, stage: null, q: null }; // prettier-ignore
   const counts = Object.fromEntries(
     (Object.keys(VIEWS) as View[]).map((key) => [key, snapshot.jobs.filter(VIEWS[key]).length]),
   );
@@ -215,7 +236,7 @@ export function Jobs() {
       )}
       <div className="grid gap-5 lg:min-h-0 lg:flex-1 lg:grid-cols-[minmax(0,380px)_minmax(0,1fr)] lg:grid-rows-[minmax(0,1fr)]">
         <div className={cx("min-w-0 lg:flex lg:flex-col", selected && "max-lg:hidden")}>
-          {unwritten > 0 && !task.running && !writing.running && (
+          {view === "review" && unwritten > 0 && !task.running && !writing.running && (
             <div className="mb-3 flex items-center justify-between gap-3 rounded-xl bg-accent-wash/60 py-2 pr-2 pl-3.5 text-13">
               <span>
                 {unwritten} {unwritten === 1 ? "match has" : "matches have"} someone to write to
@@ -236,16 +257,15 @@ export function Jobs() {
             onChange={(next) => setQuery({ view: next === "review" ? null : next, id: null })}
             options={[
               { value: "review", label: `To review ${counts.review || ""}` },
-              { value: "contact", label: "Contact" },
+              { value: "ongoing", label: `Ongoing ${counts.ongoing || ""}` },
               { value: "applied", label: `Applied ${counts.applied || ""}` },
-              { value: "dismissed", label: "Hidden" },
             ]}
           />
           <div className="relative mb-3">
             <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-faint" />
             <Input
               value={search}
-              onChange={(event) => setSearch(event.target.value)}
+              onChange={(event) => setQuery({ q: event.target.value })}
               placeholder="Filter by title, company, place"
               className="pl-9"
             />
@@ -298,6 +318,22 @@ export function Jobs() {
               }))}
             />
           </div>
+          {view === "ongoing" && (
+            <div role="group" aria-label="Where it stands" className="mb-2 flex flex-wrap gap-1.5">
+              {REPLY_KINDS.filter((kind) => stages[kind] || kind === stage).map((kind) => (
+                <button
+                  key={kind}
+                  type="button"
+                  aria-pressed={kind === stage}
+                  onClick={() => setQuery({ stage: kind === stage ? null : kind })}
+                  className={cx(CHIP, kind === stage && CHOSEN)}
+                >
+                  {REPLY_LABEL[kind]}{" "}
+                  <span className="tab opacity-70">{stages[kind]?.length ?? 0}</span>
+                </button>
+              ))}
+            </div>
+          )}
           <div role="group" aria-label="Tags" className="mb-3 flex flex-wrap gap-1.5">
             {TAGS.map((tag) => {
               const chosen = tags.includes(tag);
@@ -310,10 +346,7 @@ export function Jobs() {
                     const next = chosen ? tags.filter((other) => other !== tag) : [...tags, tag];
                     setQuery({ tags: next.length ? next.join(",") : null });
                   }}
-                  className={cx(
-                    "inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-2xs font-medium whitespace-nowrap text-soft hover:text-ink max-md:h-9",
-                    chosen && "border-accent bg-accent-wash text-accent-ink",
-                  )}
+                  className={cx(CHIP, chosen && CHOSEN)}
                 >
                   {TAG_LABEL[tag]} <span className="tab opacity-70">{tagged[tag] ?? 0}</span>
                 </button>
@@ -324,13 +357,7 @@ export function Jobs() {
             <Panel>
               <Empty icon={<Briefcase />} title={filtered ? "No matches" : "Nothing here"}>
                 {filtered ? (
-                  <Button
-                    size="sm"
-                    onClick={() => {
-                      setSearch("");
-                      setQuery(clear);
-                    }}
-                  >
+                  <Button size="sm" onClick={() => setQuery(clear)}>
                     Clear filters
                   </Button>
                 ) : view === "review" ? (
@@ -339,13 +366,17 @@ export function Jobs() {
                   ) : (
                     "Run a scan to find openings."
                   )
-                ) : view === "dismissed" ? (
-                  "Jobs you mark “Not for me” wait here, in case you want one back."
+                ) : view === "ongoing" ? (
+                  "A job comes here when the company writes back, or when you say yourself where it stands."
                 ) : null}
               </Empty>
             </Panel>
           ) : (
-            <ul className="lg:overflow-y-auto [scrollbar-width:thin] -m-1 space-y-1.5 p-1 lg:min-h-0 lg:flex-1">
+            <ul
+              ref={backDown}
+              onScroll={(event) => (listTop = event.currentTarget.scrollTop)}
+              className="lg:overflow-y-auto [scrollbar-width:thin] -m-1 space-y-1.5 p-1 lg:min-h-0 lg:flex-1"
+            >
               {list.slice(0, 200).map((job) => (
                 <li key={job.id}>
                   <JobRow job={job} active={job.id === selected?.id} query={query} />
@@ -361,10 +392,7 @@ export function Jobs() {
               job={selected}
               snapshot={snapshot}
               siblings={company === companyKey(selected) ? 0 : siblings}
-              onSiblings={() => {
-                setSearch("");
-                setQuery({ ...clear, company: companyKey(selected) });
-              }}
+              onSiblings={() => setQuery({ ...clear, company: companyKey(selected) })}
             />
           ) : (
             <Panel>
@@ -413,6 +441,7 @@ export function Jobs() {
       }
     >
       <Tabs
+        keepOpen
         tabs={[
           { value: "openings", label: "Openings" },
           { value: "fill", label: "Fill a form", count: snapshot.filling ? 1 : 0 },
@@ -549,6 +578,7 @@ function JobRow({
 }) {
   const way = applyWay(job);
   const { icon: Icon, label } = WAY_TAG[way];
+  const heard = lastReply(job);
   return (
     <Link
       to={href("/jobs", { ...query, id: job.id })}
@@ -603,6 +633,12 @@ function JobRow({
             </span>
           )}
         </div>
+        {heard && isOngoing(job) && (
+          <div className="mt-1.5 text-13 text-soft">
+            <span className="line-clamp-2">{heard.summary}</span>
+            <span className="text-2xs text-faint">They wrote {when(heard.at)}</span>
+          </div>
+        )}
         <JobTagPills job={job} className="mt-1.5" />
       </div>
     </Link>
@@ -773,7 +809,7 @@ function Detail({
           {canFill && (
             <Button
               size="sm"
-              variant={job.emails.length ? "plain" : "primary"}
+              variant={applyWay(job) === "email" ? "plain" : "primary"}
               disabled={busy !== null}
               onClick={async () => {
                 if (snapshot.filling?.jobId === job.id)
@@ -807,10 +843,13 @@ function Detail({
               size="sm"
               variant="ghost"
               onClick={() => {
-                void act(
+                void hideJob(
+                  job.id,
                   "job/status",
                   { id: job.id, status: "dismissed" },
-                  job.strider ? "Hidden here. It is not declined on Strider" : "Hidden",
+                  job.strider
+                    ? "Off your list here. It is not declined on Strider"
+                    : "Off your list",
                 );
                 setQuery({ id: null });
               }}

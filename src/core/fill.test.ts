@@ -8,8 +8,10 @@ import {
   fillProblem,
   fitValue,
   formAddress,
+  isMoot,
   isPersonal,
   isSecret,
+  listOf,
   optionFor,
   plainLabel,
   queriesFor,
@@ -17,6 +19,7 @@ import {
   SAYS_CLOSED,
   SAYS_SENT,
   savedAnswer,
+  tagFor,
 } from "./fill.ts";
 import type { FillButton, FillField } from "./types.ts";
 
@@ -31,6 +34,9 @@ const me = {
 };
 const field = (patch: Partial<FillField>): FillField => ({
   key: "h0-1",
+  id: "",
+  section: "",
+  entry: false,
   label: "Question",
   hint: "",
   type: "text",
@@ -45,6 +51,7 @@ const field = (patch: Partial<FillField>): FillField => ({
   warning: null,
   filled: null,
   problem: null,
+  note: null,
   ...patch,
 });
 const basic = (label: string, labels: string[] = [], type: FillField["type"] = "text") =>
@@ -96,6 +103,42 @@ test("picks an option only when it is clear which one", () => {
   expect(fitValue({ type: "many", options: ["Go", "Rust"] }, ["go", "Zig"])).toEqual(["Go"]);
   expect(fitValue({ type: "number", options: [] }, ["about 5"])).toBeNull();
   expect(fitValue({ type: "date", options: [] }, ["2026-02-01"])).toBe("2026-02-01");
+});
+
+test("finds the skill meant among longer names", () => {
+  const rows = ["Go (Game)", "Go (Programming Language)", "Python Tools", "Docker (Software)"];
+  expect(tagFor(rows, "Go")).toBe("Go (Programming Language)");
+  expect(tagFor(rows, "docker")).toBe("Docker (Software)");
+  expect(tagFor(rows, "Go (Game)")).toBe("Go (Game)");
+  expect(tagFor(["Artificial Intelligence (AI)", "AI Systems"], "AI")).toBe(
+    "Artificial Intelligence (AI)",
+  );
+  expect(tagFor(["Java Servlets", "JavaScript"], "Java")).toBe("Java Servlets");
+  expect(tagFor(["Rust Belt", "Rust Removal"], "Rust")).toBeNull();
+  expect(tagFor(rows, "")).toBeNull();
+});
+
+test("takes a month the ways it is written", () => {
+  const month = (text: string) => fitValue({ type: "month", options: [] }, [text]);
+  expect(["2025-03", "2025-3", "3/2025", "2025-03-01"].map(month)).toEqual(
+    Array.from({ length: 4 }, () => "2025-03"),
+  );
+  expect(["2025", "2025-13", "March"].map(month)).toEqual([null, null, null]);
+});
+
+test("a question another answer settles is nobody's to answer", () => {
+  const job = (label: string, patch: Partial<FillField>) =>
+    field({ label, entry: true, section: "Work Experience 2", required: true, ...patch });
+  const to = job("To", { type: "month" });
+  const from = job("From", { type: "month" });
+  const here = job("I currently work here", { type: "check", value: "yes" });
+  expect([to, from, here].map((it) => isMoot(it, [to, from, here]))).toEqual([true, false, false]);
+  const other = { ...here, section: "Work Experience 3" };
+  expect(isMoot(to, [to, other])).toBe(false);
+  expect(isMoot(to, [to, { ...here, value: "no" }])).toBe(false);
+  const entry = job("Keep this entry", { type: "entry", value: "remove" });
+  expect([from, entry].map((it) => isMoot(it, [from, entry]))).toEqual([true, false]);
+  expect([listOf("Work Experience 12"), listOf("Resume")]).toEqual(["Work Experience", "Resume"]);
 });
 
 test("uses what you answered before, if it still fits", () => {
